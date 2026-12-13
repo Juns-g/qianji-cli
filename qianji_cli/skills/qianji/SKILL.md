@@ -107,9 +107,13 @@ metadata:
 - **`--tags`**：完全不传表示保留原标签；传不含标签 ID 的值（通常写成 `--tags ""`）表示清空。
 - **分类/账本参数接受"名称或 ID"**：名称有歧义时先查 `categories`/`books` 用 ID。
 - **`--flag` 是位掩码**：1 = 不计收支，2 = 不计预算，可叠加（如 3）。
-- **外币**：仅非本位币会自动按汇率折算；给 `--currency` 时 `--money` 是原币金额，
-  `--base-money` 可覆盖折算后的本位币金额。本位币账单不能传 `--base-money`；
-  该说明适用于 `add`/`import`，`edit` 不支持 `--base-money`。
+- **多币种**（README「多币种」有完整模型）：关联资产的账单 `money` = 资产币种金额。
+  - 外币账户消费：`add --asset 美元账户 --money 16.62`（不给 `--currency`，金额就是资产币种）。
+  - 人民币卡刷外币：`--currency USD --money <标价> --account-amount <卡上实际扣款>`；不给 account-amount 会按汇率估算并标 `estimated=true`，应告诉用户。
+  - 跨币种 `transfer`/`repay` 必须给 `--to-amount`（转入实际到账）或 `--estimate`。
+  - 外币 `refund`：`--money` 按原消费币种；到账资产币种不同时必须给 `--account-amount` 或 `--estimate`；`--to-asset` 可换到账资产。
+  - `edit` 外币账单：`--money` 是原币金额，tv/bv 按历史汇率缩放；改到不同币种资产需 `--account-amount` 或 `--estimate`。
+  - 只读：`assets --fx` 看折算汇总，`fx-audit` 看按账单重算余额的差额（只提示，不下结论）。
 - **`edit` 未提供的字段保持原值**；`--income`/`--expense` 切换类型时必须同时给 `--category`。
   `edit --asset <名称或ID|-1>` 可改关联资产；外币、已关联退款/报销的账单仍拒绝编辑。
 - **图片**：`add --image PATH`（可重复，≤6）、`edit --image PATH`（追加）/`--clear-images`；

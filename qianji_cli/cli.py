@@ -32,6 +32,7 @@ import tempfile
 import unicodedata
 from pathlib import Path
 
+from . import fx as fx_mod
 from . import state
 from .client import (
     CATEGORY_SYNC_NOTE,
@@ -965,13 +966,25 @@ def cmd_bills(client, args):
     shown = rows[: args.limit] if args.limit else rows
     lines = []
     payload_list = []
+    asset_cur = None
     for b, d in shown:
         label = TYPE_LABELS.get(b["type"], f"类型{b['type']}")
         cate = _category_name(cats, b.get("bookid"), b.get("cateid"))
         desc = b.get("desc") or b.get("remark") or ""
+        money_text = str(b["money"])
+        curr = (b.get("extra") or {}).get("curr") if isinstance(b.get("extra"), dict) else None
+        if isinstance(curr, dict) and curr.get("ss"):
+            if asset_cur is None:
+                asset_cur = _asset_currency_map(client)
+            if int(b["type"]) in (2, 3):
+                tgt = f"{curr.get('tv')} {curr.get('ts')}" if curr.get("ts") else money_text
+                money_text = f"{curr.get('sv')} {curr.get('ss')} → {tgt}"
+            else:
+                acur = asset_cur.get(str(b.get("assetid")), "")
+                money_text = f"原币 {curr.get('sv')} {curr.get('ss')} → {money_text} {acur}".rstrip()
         lines.append(
             f"{d}  {_clean_for_terminal(label, 40):<6} "
-            f"{_clean_for_terminal(cate, 60):<10} {b['money']:>12}  "
+            f"{_clean_for_terminal(cate, 60):<10} {_clean_for_terminal(money_text, 80):>12}  "
             f"{_clean_for_terminal(desc)}")
         item = dict(b)
         item["date"] = d
@@ -1076,6 +1089,7 @@ def cmd_add(client, args):
         tags=_parse_tags(getattr(args, "tags", None)),
         assetid=str(asset["id"]) if asset else "-1",
         images=images or None,
+        account_amount=getattr(args, "account_amount", None),
     )
     created["category_name"] = cate.get("name")
     created["bookid"] = bookid
@@ -1083,8 +1097,14 @@ def cmd_add(client, args):
         created["asset_name"] = asset.get("name")
     label = "收入" if bill_type == 1 else "支出"
     if created.get("currency"):
+        curr = created.get("curr") or {}
+        acct_cur = curr.get("ts") if asset and curr.get("ts") != curr.get("bs") else \
+            (curr.get("ss") if asset else curr.get("bs"))
         money_desc = (f"{created['source_money']} {created['currency']}"
-                      f"（折 {created['money']} 元）")
+                      f" → 账单金额 {created['money']} {acct_cur or ''}"
+                      f"（本位币 {curr.get('bv')} {curr.get('bs')}）")
+        if created.get("estimated"):
+            money_desc += f"［按当前汇率估算：{','.join(created.get('estimated_fields') or [])}］"
     else:
         money_desc = f"{created['money']} 元"
     human = (f"已记账并核验通过：{label} {money_desc}"
@@ -1190,10 +1210,19 @@ def cmd_edit(client, args):
         assetid=assetid,
         add_images=images or None,
         clear_images=bool(getattr(args, "clear_images", False)),
+        account_amount=getattr(args, "account_amount", None),
+        base_money=getattr(args, "base_money", None),
+        estimate=bool(getattr(args, "estimate", False)),
     )
     human = f"已改账并核验通过：{updated['money']} 元｜账单 ID {updated['id']}"
     if images or getattr(args, "clear_images", False):
         human += f"\n图片（核验后）{len(updated.get('images') or [])} 张"
+    if updated.get("curr"):
+        c = updated["curr"]
+        human += (f"\n币种：原币 {c.get('sv')} {c.get('ss')}｜本位币 {c.get('bv')} {c.get('bs')}"
+                  + (f"｜目标 {c.get('tv')} {c.get('ts')}" if c.get("ts") else ""))
+        if updated.get("estimated"):
+            human += f"［按当前汇率估算：{','.join(updated.get('estimated_fields') or [])}］"
     for check in updated.get("balance_checks") or []:
         human += f"\n资产 {check.get('asset_name') or check.get('asset_id')}" + \
             _balance_text(check)
@@ -1208,8 +1237,19 @@ def cmd_delete(client, args):
     return 0
 
 
+def _asset_currency_map(client):
+    try:
+        base = client.base_currency()
+        return {str(a.get("id")): fx_mod.asset_currency(a, base)
+                for a in client.list_assets(include_hidden=True)}
+    except QianjiError:
+        return {}
+
+
 def cmd_assets(client, args):
     assets = client.list_assets(include_hidden=args.all)
+    if getattr(args, "fx", False):
+        return _assets_fx(client, args, assets)
     if args.json:
         emit(args, assets, "")
         return 0
@@ -1221,6 +1261,71 @@ def cmd_assets(client, args):
               f"{_clean_for_terminal(a.get('groupname'))}｜"
               f"余额 {_clean_for_terminal(a.get('money', '?'), 40)}｜"
               f"ID {_clean_for_terminal(a['id'], 80)}")
+    return 0
+
+
+def _assets_fx(client, args, assets):
+    base = client.base_currency()
+    summary = fx_mod.fx_summary(assets, client._price_map(), base)
+    if args.json:
+        emit(args, summary, "")
+        return 0
+    lines = [f"本位币 {base}；按当前 baseprice 折算"]
+    for r in summary["assets"]:
+        tags = []
+        if not r["incount"]:
+            tags.append("不计入总资产")
+        if r["liability"]:
+            tags.append("负债")
+        lines.append(
+            f"{_clean_for_terminal(r['name'])}｜{r['money']} {r['currency']}"
+            f"｜≈ {r['base_value'] if r['base_value'] is not None else '?'} {base}"
+            + (f"｜{'、'.join(tags)}" if tags else ""))
+    lines.append("按币种合计：")
+    for c in summary["by_currency"]:
+        lines.append(f"  {c['currency']}：{c['money']}（{c['count']} 个）≈ {c['base_value']} {base}")
+    tot = summary["totals"]
+    lines.append(f"总计（计入总资产）：资产 {tot['assets']}｜负债 {tot['liabilities']}"
+                 f"｜净值 {tot['net']} {base}；不计入总资产 {tot['not_counted']} {base}")
+    if summary["missing_price"]:
+        lines.append("缺少汇率的币种：" + "、".join(summary["missing_price"]))
+    emit(args, summary, "\n".join(lines))
+    return 0
+
+
+def cmd_fx_audit(client, args):
+    assets = client.list_assets(include_hidden=True)
+    if getattr(args, "asset", None):
+        target = _resolve_asset(client, args.asset)
+        assets = [a for a in assets if str(a.get("id")) == str(target["id"])]
+    base = client.base_currency()
+    bills = client.sync_pull_raw("-1")["bills"]
+    result = fx_mod.recompute_balances(assets, bills)
+    names = {str(a.get("id")): a.get("name") for a in assets}
+    curs = {str(a.get("id")): fx_mod.asset_currency(a, base) for a in assets}
+    for row in result["assets"]:
+        row["name"] = names.get(row["id"])
+        row["currency"] = curs.get(row["id"])
+    from decimal import Decimal as _D
+    mismatched = [r for r in result["assets"] if _D(r["diff"]) != 0]
+    result["summary"] = {"assets": len(result["assets"]), "mismatched": len(mismatched),
+                         "bills_scanned": len(bills)}
+    result["note"] = ("差额非 0 可能来自不生成账单的余额校准、未确认类型的账单或历史录入口径，"
+                      "此处不下结论。")
+    lines = ["资产｜币种｜实际余额｜账单重算｜差额｜账单数"]
+    for r in result["assets"]:
+        lines.append(f"{_clean_for_terminal(r['name'])}｜{r['currency']}｜{r['actual']}｜"
+                     f"{r['recomputed']}｜{r['diff']}｜{r['bills']}"
+                     + (f"｜其中 {r['tv_mismatch_bills']} 笔 money≠到账金额 tv"
+                        f"（若按 tv 记差额 {r['diff_if_tv']}）" if r.get("tv_mismatch_bills") else "")
+                     + ("" if r["initmoney"] is not None else "｜（无 initmoney，按 0 起算）"))
+    lines.append(f"共 {len(result['assets'])} 个资产，差额非 0 的 {len(mismatched)} 个；"
+                 f"扫描账单 {len(bills)} 笔")
+    if result["unknown_types"]:
+        lines.append("未计入的账单类型（含义未确认）：" + "，".join(
+            f"type {k}: {v} 笔" for k, v in sorted(result["unknown_types"].items())))
+    lines.append(result["note"])
+    emit(args, result, "\n".join(lines))
     return 0
 
 
@@ -1293,6 +1398,7 @@ def cmd_import(client, args):
                         "remark": str(row.get("remark") or "").strip(),
                         "when": _date_when(str(row.get("date") or "").strip() or None),
                         "currency": currency, "base_money": base_money,
+                        "account_amount": str(row.get("account_amount") or "").strip() or None,
                     })
                 except QianjiError as exc:
                     errors.append(f"第 {i} 行：{exc}")
@@ -1391,11 +1497,20 @@ def cmd_transfer(client, args, credit=False):
         bookid=bookid, from_id=src["id"], target_id=dst["id"],
         money=args.money, fee=args.fee or 0, discount=args.discount or 0,
         remark=args.remark or "", when=_date_when(args.date), credit=credit,
+        to_amount=getattr(args, "to_amount", None),
+        estimate=bool(getattr(args, "estimate", False)),
+        base_money=getattr(args, "base_money", None),
     )
     label = "信用卡还款" if credit else "转账"
     human = (f"已{label}并核验通过：{src.get('name')} → {dst.get('name')}"
-             f"｜出账 {created['money']}｜入账 {created['stored_money']}"
+             f"｜出账 {created['money']} {created.get('from_currency') or ''}"
+             f"｜入账 {created.get('target_amount', created['stored_money'])}"
+             f" {created.get('target_currency') or ''}"
              f"｜账单 ID {created['id']}")
+    if created.get("estimated"):
+        human += f"［按当前汇率估算：{','.join(created.get('estimated_fields') or [])}］"
+    if created.get("balance_checks"):
+        human += "｜两端余额核验通过"
     emit(args, created, human)
     return 0
 
@@ -1690,9 +1805,23 @@ def cmd_loan_finish(client, args):
 
 
 def cmd_refund(client, args):
-    out = client.create_refund(args.id, args.money, remark=args.remark,
-                               when=_date_when(args.date))
-    emit(args, out, f"已退款并核验通过：{out['money']} 元｜退款账单 ID {out['id']}")
+    to_asset = None
+    if getattr(args, "to_asset", None) not in (None, ""):
+        to_asset = str(_resolve_asset(client, args.to_asset)["id"])
+    out = client.create_refund(
+        args.id, args.money, remark=args.remark, when=_date_when(args.date),
+        to_asset=to_asset, account_amount=getattr(args, "account_amount", None),
+        estimate=bool(getattr(args, "estimate", False)),
+        base_money=getattr(args, "base_money", None))
+    human = (f"已退款并核验通过：原币 {out['original_amount']} {out['original_currency']}"
+             f" → 到账 {out['account_amount']} {out['account_currency']}"
+             f"｜退款账单 ID {out['id']}")
+    if out.get("estimated"):
+        human += f"［按当前汇率估算：{','.join(out.get('estimated_fields') or [])}］"
+    for check in out.get("balance_checks") or []:
+        human += f"\n到账资产 {check.get('asset_name') or check.get('asset_id')}" + \
+            _balance_text(check)
+    emit(args, out, human)
     return 0
 
 
@@ -2664,6 +2793,11 @@ def build_parser():
     sp.add_argument("--json", action="store_true")
     sp.set_defaults(fn=cmd_bill_image)
 
+    sp = sub.add_parser("fx-audit", help="按账单重算资产余额并与实际余额对比（只读，全量拉账单）")
+    sp.add_argument("--asset", help="只看某个资产（名称或 ID）")
+    sp.add_argument("--json", action="store_true")
+    sp.set_defaults(fn=cmd_fx_audit)
+
     sp = sub.add_parser("audit", help="查看本机审计日志（--confirm 写入记录）")
     sp.add_argument("--limit", type=int, default=20, help="最近 N 条（0 = 全部）")
     sp.add_argument("--json", action="store_true")
@@ -2704,7 +2838,9 @@ def build_parser():
     sp.add_argument("--remark", help="备注")
     sp.add_argument("--date", help="YYYY-MM-DD（缺省今天）")
     sp.add_argument("--currency", help="原币币种（如 USD）；给出时 --money 为原币金额，自动按汇率折本位币")
-    sp.add_argument("--base-money", help="实际本位币金额（如银行卡结算额），覆盖汇率折算")
+    sp.add_argument("--base-money", help="本位币金额 bv（覆盖汇率折算）")
+    sp.add_argument("--account-amount",
+                    help="资产币种实际扣款/入账额（--currency 与资产币种不同时，如信用卡结算额）；不给按汇率估算")
     sp.add_argument("--tags", help="标签 ID，逗号分隔（写进 extra.tags）")
     sp.add_argument("--asset", default="-1",
                     help="资产账户名称或 ID（缺省 -1 = 不关联资产）；写入后核验余额变化")
@@ -2740,6 +2876,10 @@ def build_parser():
     sp.add_argument("--asset", help="改关联资产：名称或 ID；-1 取消关联")
     sp.add_argument("--image", action="append", metavar="PATH",
                     help="追加账单图片（可重复；原有图片保留，总数 ≤6）")
+    sp.add_argument("--account-amount", help="外币账单：资产币种实际金额 tv（覆盖按历史汇率缩放）")
+    sp.add_argument("--base-money", help="外币账单：本位币金额 bv（覆盖按历史汇率缩放）")
+    sp.add_argument("--estimate", action="store_true",
+                    help="改到不同币种资产且未给 --account-amount 时，按当前汇率估算")
     sp.add_argument("--clear-images", action="store_true",
                     help="清空账单原有图片（可与 --image 同用：先清空再追加）")
     sp.add_argument("--json", action="store_true")
@@ -2752,6 +2892,7 @@ def build_parser():
 
     sp = sub.add_parser("assets", help="资产账户列表")
     sp.add_argument("--all", action="store_true", help="包含隐藏资产")
+    sp.add_argument("--fx", action="store_true", help="多币种视图：原币余额、折本位币、按币种合计")
     sp.add_argument("--json", action="store_true")
     sp.set_defaults(fn=cmd_assets)
 
@@ -2833,6 +2974,9 @@ def build_parser():
     sp.add_argument("--remark", help="备注")
     sp.add_argument("--date", help="日期 YYYY-MM-DD（缺省今天）")
     sp.add_argument("--book", help="账本名或 ID（缺省默认账本）")
+    sp.add_argument("--to-amount", help="跨币种：转入资产实际到账金额（转入资产币种）")
+    sp.add_argument("--estimate", action="store_true", help="跨币种且未给 --to-amount 时按当前汇率估算到账")
+    sp.add_argument("--base-money", help="跨币种且两端都不是本位币时：本位币折算金额 bv")
     sp.add_argument("--json", action="store_true")
     sp.set_defaults(fn=cmd_transfer)
 
@@ -2845,6 +2989,9 @@ def build_parser():
     sp.add_argument("--remark", help="备注")
     sp.add_argument("--date", help="日期 YYYY-MM-DD（缺省今天）")
     sp.add_argument("--book", help="账本名或 ID（缺省默认账本）")
+    sp.add_argument("--to-amount", help="跨币种：转入资产实际到账金额（转入资产币种）")
+    sp.add_argument("--estimate", action="store_true", help="跨币种且未给 --to-amount 时按当前汇率估算到账")
+    sp.add_argument("--base-money", help="跨币种且两端都不是本位币时：本位币折算金额 bv")
     sp.add_argument("--json", action="store_true")
     sp.set_defaults(fn=cmd_repay)
 
@@ -2939,7 +3086,11 @@ def build_parser():
 
     sp = sub.add_parser("refund", help="对一笔支出退款")
     sp.add_argument("--id", required=True, help="原支出账单 ID")
-    sp.add_argument("--money", required=True, help="退款金额")
+    sp.add_argument("--money", required=True, help="退款金额（原消费币种；累计不超过原支出）")
+    sp.add_argument("--to-asset", help="到账资产名称或 ID（缺省原账资产）")
+    sp.add_argument("--account-amount", help="到账资产币种实际金额（与原消费币种不同时必填，或 --estimate）")
+    sp.add_argument("--estimate", action="store_true", help="跨币种且未给 --account-amount 时按当前汇率估算")
+    sp.add_argument("--base-money", help="两端都不是本位币时：本位币折算金额")
     sp.add_argument("--remark")
     sp.add_argument("--date", help="YYYY-MM-DD（缺省今天）")
     sp.add_argument("--json", action="store_true")

@@ -234,6 +234,8 @@ class FakeServer:
         # 模拟余额异常（每次生效时额外加上该值）。
         self.link_bill_assets = False
         self.balance_skew = "0"
+        # 退款后在父账 extra.rfds 记录子账单（可选，模拟生产父子关系）
+        self.link_refund_rfds = False
 
     def _link_bill_asset(self, bill, sign):
         from decimal import Decimal
@@ -273,10 +275,15 @@ class FakeServer:
                     stored_amt = Decimal(str(bill["money"]))
                     src = self.assets.get(str(bill.get("fromid")))
                     dst = self.assets.get(str(bill.get("targetid")))
+                    # 观察口径：手续费由转出方多付、优惠由转入方多收
                     if src is not None:
-                        src["money"] = str(Decimal(str(src["money"])) - stored_amt - abs(adj))
+                        src["money"] = str(Decimal(str(src["money"])) - stored_amt - max(adj, Decimal("0")))
+                    curr = (bill.get("extra") or {}).get("curr") or {}
                     if dst is not None:
-                        dst["money"] = str(Decimal(str(dst["money"])) + stored_amt)
+                        # 跨币种转账：转入资产按 tv 入账（生产观察）
+                        credit = Decimal(str(curr["tv"])) if curr.get("ts") and \
+                            curr.get("ts") != curr.get("ss") else stored_amt + max(-adj, Decimal("0"))
+                        dst["money"] = str(Decimal(str(dst["money"])) + credit)
             for bid in bills.get("dellist", []):
                 self._link_bill_asset(self.store.get(str(bid)), -1)
                 self.store.pop(str(bid), None)
@@ -286,15 +293,29 @@ class FakeServer:
             src = self.store[form["did"][0]]
             spec = json.loads(form["v"][0], parse_int=str, parse_float=str)
             rid = str(int(src["id"]) + 7 + len(self.store))
+            child_extra = {"refundsid": src["id"], "flag": 0, "tags": [], "transfee": 0}
+            if spec.get("currency"):
+                child_extra["curr"] = dict(spec["currency"])
+            dest = str(spec.get("assetid", src.get("assetid", "-1")))
             self.store[rid] = {
                 "id": rid, "userid": src["userid"], "bookid": src["bookid"],
                 "cateid": src["cateid"], "type": "20", "money": spec["money"],
                 "time": spec["time"], "remark": spec.get("remark", ""),
-                "status": "1", "assetid": "-1", "fromid": "-1", "targetid": "-1",
+                "status": "1", "assetid": dest, "fromid": "-1", "targetid": "-1",
                 "createtime": spec["time"], "updatetime": spec["time"],
                 "platform": "0", "images": [],
-                "extra": {"refundsid": src["id"], "flag": 0, "tags": [], "transfee": 0},
+                "extra": child_extra,
             }
+            if self.link_refund_rfds:
+                pextra = dict(src.get("extra") or {})
+                rfds = dict(pextra.get("rfds") or {})
+                rfds[rid] = spec["money"]
+                pextra["rfds"] = rfds
+                src["extra"] = pextra
+            if self.link_bill_assets and dest in self.assets:
+                from decimal import Decimal
+                a = self.assets[dest]
+                a["money"] = str(Decimal(str(a["money"])) + Decimal(str(spec["money"])))
             return json.dumps({"ec": 200, "data": {"list": []}})
         if path == "/baoxiao/baoxiao":
             spec = json.loads(form["v"][0], parse_int=str, parse_float=str)

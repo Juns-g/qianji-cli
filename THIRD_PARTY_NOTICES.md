@@ -72,6 +72,48 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
+## Adapted from: Nevery-qiao/qianji-agent (foreign-currency refunds)
+
+The foreign-currency refund model in `QianjiClient.create_refund` (refund amount
+kept in the original currency for the refundable cap, destination-account
+amount as `money`, `refund2` `currency={ss,sv,ts,tv,bs,bv}` payload) follows
+[`Nevery-qiao/qianji-agent`](https://github.com/Nevery-qiao/qianji-agent)
+(`qianji_agent/refunds.py`), which is MIT-licensed. The code here is an
+independent standard-library implementation. Its copyright and license notice
+are reproduced in full below.
+
+```text
+MIT License
+
+Copyright (c) 2026 Nevery-qiao
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
+
+## Behavioral reference: fangzhengjin/qianji-mcp (multi-currency)
+
+The multi-currency helpers (`build_common_curr`, `fx_rescale`, cross-currency
+transfer `curr`, stored-money rule for common bills) follow the conversion rules
+of `fangzhengjin/qianji-mcp` (`buildCurrencyExtra`, `storedCommonBillMoney`,
+`rescaleCurrencyExtra`), MIT-licensed; its notice is reproduced in the section
+below.
+
 ## Notices carried over from BerBai/qianji-mcp
 
 The upstream project shipped the following third-party notices, which are

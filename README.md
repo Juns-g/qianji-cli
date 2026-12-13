@@ -82,7 +82,57 @@ qianji add --money 0.01 --category 其它 --asset 示例银行卡 --remark 测�
   普通资金账户不符时报 `WRITE_UNCONFIRMED`（账单已落账，**不要重试**，请核查）；外币资产、信用卡/借贷类资产、
   待报销账单等口径无法精确判断时，只报 `balance_verified=false` 并说明原因，不当失败。
 - `edit` 支持关联资产的账单（上游会拒绝），可用 `--asset` 改到另一资产或 `-1` 取消关联；
-  金额/资产/类型变化时核验旧资产回滚、新资产扣/加。外币、已关联退款/报销的账单仍拒绝编辑（带图片的账单可编辑，原图片默认保留）。
+  金额/资产/类型变化时核验旧资产回滚、新资产扣/加。已关联退款/报销的账单仍拒绝编辑；外币账单与带图片的账单可编辑（见「多币种」，原图片默认保留）。
+
+### 多币种
+
+账单 `extra.curr = {ss, sv, bs, bv, ts, tv}`（由作者账号的真实账单只读反推、并用资产余额重算验证）：
+
+| 字段 | 含义 |
+|---|---|
+| `ss` / `sv` | 来源币种 / 金额（实际输入或商户标价；转账时为转出资产币种与金额） |
+| `bs` / `bv` | 写入时的本位币及折算金额（历史统计口径，不随汇率重算） |
+| `ts` / `tv` | 资金实际进出资产的币种 / 金额（转账为转入资产；老账单可能没有） |
+
+账单 `money` 的含义：
+
+- **普通收支**（支出/收入/待报销）：`money` = **资产币种金额**。资产币种 = `ss` 时 `money = sv`
+  （此时 `ts/tv` 记本位币口径，与官方 App 一致）；否则 `money = tv`（`ts` = 资产币种）。不关联资产时沿用上游：`money = bv`。
+- **转账/还款**：`ss/sv` 转出、`ts/tv` 转入；转出资产 −金额（手续费口径同前），转入资产 +`tv`。同币种转账不写 curr。
+- **退款**：`sv` 为原消费币种退款额（累计可退按原币判断），`money` 为到账资产币种金额。
+- 换算缺省值用 `/currency/listv2` 的 baseprice：汇率 = 两币种 baseprice 之比（HALF_UP 10 位），金额 HALF_EVEN 2 位。
+  估算出来的金额会在输出里标 `estimated=true`。
+- 余额核验一律按资产币种精确比较，外币资产同样给出 `balance_verified=true/false`。
+- 服务端给资产记账时用的是 `curr.tv`（`ts` = 资产币种时），不是 `money`：作者账号实测提交 `money=0.01、tv=0.08`
+  的跨币种退款，到账人民币账户 +0.08。本工具始终让两者一致；历史账单里两者不一致的行，`fx-audit` 会单独标出。
+
+真实账号验收（作者账号的测试资产，0.01 级金额，验完已删除并核对余额回到基线）：USD 账户收入/支出、人民币卡刷 USD、
+USD→HKD 换汇、CNY→HKD 跨币转账、同币种转账的优惠与手续费口径、外币消费退款到同币种与跨币种账户、外币账单改金额（按历史汇率缩放）。
+
+场景示例（先不带 `--confirm` 看载荷，确认后再加）：
+
+```bash
+# 外币账户消费：金额就是 USD，不用 --currency；--base-money 可指定本位币折算
+qianji add --money 16.62 --category 餐饮 --asset 美元账户
+# 人民币卡刷外币：--money 是 USD 标价，--account-amount 是卡上实际扣的人民币（不给则按汇率估算）
+qianji add --money 16.90 --currency USD --category 餐饮 --asset 人民币卡 --account-amount 112.89
+# 换汇 / 跨境转账：必须给转入端实际到账（或 --estimate）
+qianji transfer --from 港币账户 --to 美元账户 --money 1579.66 --to-amount 200.30 --base-money 1351.06
+qianji transfer --from 人民币卡 --to 美元账户 --money 1000 --to-amount 140.12
+# 外币退款：--money 按原消费币种，--account-amount 是到账资产币种实际金额
+qianji refund --id <原支出ID> --money 45 --account-amount 6.75
+qianji refund --id <原支出ID> --money 16.62 --to-asset 人民币卡 --account-amount 111.50
+# 改外币账单：只改 --money（原币）时按账单历史汇率等比缩放 tv/bv；也可显式 --account-amount/--base-money
+qianji edit --id <账单ID> --money 33.80
+qianji edit --id <账单ID> --asset 港币账户 --account-amount 130.00   # 改到不同币种资产需给新资产金额或 --estimate
+# 只读视图
+qianji assets --fx                 # 原币余额、折本位币、按币种合计、总计（区分不计入总资产/负债）
+qianji fx-audit [--asset 美元账户]  # 按账单重算余额 vs 实际余额（全量拉账单）
+```
+
+外币账户余额校准建议：先 `fx-audit` 找出差额非 0 的资产；差额可能来自不生成账单的余额校准、含义未确认的账单类型
+或历史录入口径（例如早期跨币种退款 `money` 记成了原币金额），本工具不下结论。确需校准时在官方 App 里直接改余额，
+或用 `asset-edit --money`，不要用记账去“凑”余额。
 
 ### 账单图片
 
@@ -128,7 +178,7 @@ qianji edit --id <账单ID> --asset 现金 --confirm           # 改关联资产
 qianji delete --id <账单ID> --confirm --yes     # 删账（不可恢复；危险命令需 --yes 或交互 y）
 qianji refund --id <支出ID> --money 4.00        # 退款（可部分退）
 qianji reimburse --id <待报销ID> --money 99     # 报销
-qianji add --money 100 --currency USD --category 餐饮   # 外币账单：100 美元按汇率折本位币并记录原币
+qianji add --money 100 --currency USD --asset 美元账户 --category 餐饮   # 外币账户直接记 100 美元（见「多币种」）
 qianji add --money 100 --currency USD --base-money 668 --category 餐饮  # 以实际结算额为准
 qianji currencies                               # 币种表与汇率
 qianji import --file bills.csv --asset 现金     # CSV 批量导入（见下；先 dry-run，再 --confirm）
@@ -228,7 +278,8 @@ MCP 返回的账单/资产等数据会进入 MCP 客户端与模型上下文，�
 
 - 普通收支之外的复杂账务（转账/还款/退款/报销/分期/存钱/周期记账等）沿用上游实现与其核验逻辑；
   其中只有部分在作者账号上验证过，余额口径详见各命令输出。
-- 不支持外币账单编辑、账本创建、改密码；账单图片 URL 规则未确认（见上）。
+- 不支持账本创建、改密码。
+- 外币报销（type 21）沿用上游实现，未按多币种建模；账单类型 4/7/11 的余额含义未确认，`fx-audit` 不计入。
 - `batch-modify` 不支持改资产。
 - 性能：分类解析只读 `/category/listv2`；改/删账查原账单依次用本机 `bills --cache` 缓存（增量刷新）→ 近 14 天变更窗口 → 全量；
   写后核验先拉近 1 小时变更窗口，缺失才按账本全量回拉。
@@ -248,6 +299,7 @@ uv run --python 3.9  --with pytest python -m pytest -q
 
 - 感谢 [BerBai/qianji-mcp](https://github.com/BerBai/qianji-mcp)：本项目以其 v1.1.1 为起点（MIT），
   原版权与许可保留在 [LICENSE](LICENSE) 与 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
+- 外币退款模型参考 [Nevery-qiao/qianji-agent](https://github.com/Nevery-qiao/qianji-agent)（MIT），换算规则参考 fangzhengjin/qianji-mcp（MIT）。
 - 账单图片上传流程改编自 [ljq29/MCP_qianji](https://github.com/ljq29/MCP_qianji)（MIT），声明见 THIRD_PARTY_NOTICES.md。
 - 上游声明的 `fangzhengjin/qianji-mcp`（MIT）行为参考声明一并保留。
 - 来源边界（不含 APK、反编译产物、官方客户端源码或无许可证仓库代码）见 [PROVENANCE.md](PROVENANCE.md)。

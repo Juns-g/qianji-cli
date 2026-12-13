@@ -31,6 +31,10 @@ bill cache) are original code written for this project. They are based only on:
 4. the inherited MIT-licensed upstream code.
 5. for bill image upload only: the MIT-licensed `ljq29/MCP_qianji` upload
    flow, adapted to the standard library (notice in `THIRD_PARTY_NOTICES.md`).
+6. for multi-currency: the MIT-licensed conversion rules of
+   `fangzhengjin/qianji-mcp` and refund model of `Nevery-qiao/qianji-agent`
+   (notices in `THIRD_PARTY_NOTICES.md`), plus a read-only reconstruction of the
+   `extra.curr` data model from the author's own ledger.
 
 ## What is not included
 

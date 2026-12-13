@@ -232,13 +232,12 @@ class AssetBalanceTest(unittest.TestCase):
         self.assertEqual(ctx.exception.code, "WRITE_UNCONFIRMED")
         self.assertFalse(ctx.exception.details["retryable"])
 
-    def test_foreign_asset_reports_unverified_without_failing(self):
+    def test_foreign_asset_now_verified_exactly(self):
+        # 第三轮：账单 money 即资产币种金额，外币资产也精确核验
         server = self._server(currency="USD")
         out = _client(server).create_bill("-1", "10", "2.00", assetid="777")
         self.assertTrue(out["verified"])
-        self.assertFalse(out["balance_verified"])
-        self.assertIn("外币", out["balance_check"]["reason"])
-
+        self.assertTrue(out["balance_verified"])
     def test_credit_asset_mismatch_is_soft(self):
         server = self._server(atype="2", money="-50.00")
         server.balance_skew = "4.00"
@@ -282,10 +281,9 @@ class EditAssetBillTest(unittest.TestCase):
         self.assertTrue(out["verified"])
         self.assertNotIn("balance_checks", out)
 
-    def test_foreign_and_related_bills_still_refused(self):
-        # 带图片的账单在第二轮放开（见 BillImageTest）；外币与关联退款仍拒绝。
-        for bill in (dict(PLAIN_BILL, assetid="777", extra={"curr": {"ss": "USD"}}),
-                     dict(PLAIN_BILL, assetid="777", extra={"rfds": {"1": {}}})):
+    def test_related_bills_still_refused(self):
+        # 带图片（第二轮）与外币（第三轮）账单已放开；关联退款仍拒绝。
+        for bill in (dict(PLAIN_BILL, assetid="777", extra={"rfds": {"1": {}}}),):
             server = self._server(bill)
             with self.assertRaises(QianjiError) as ctx:
                 _client(server).update_bill(bill["id"], money="1.00")
