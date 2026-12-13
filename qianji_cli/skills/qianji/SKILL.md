@@ -8,7 +8,7 @@ description: >-
   非钱迹账本，或未安装本 CLI 的纯咨询场景。
 metadata:
   author: "Juns-g（派生自 BerBai/qianji-mcp 的 skill）"
-  version: "0.1.0"
+  version: "0.2.0"
 ---
 
 # qianji CLI 使用手册
