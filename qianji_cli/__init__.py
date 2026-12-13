@@ -9,4 +9,4 @@ try:
 except PackageNotFoundError:
     # 未安装（源码直跑 / 离线测试）：回退到与 pyproject 一致的字面量，
     # 由 tests/test_version.py 守护两者同步。
-    __version__ = "0.2.0"
+    __version__ = "0.3.0"

@@ -188,6 +188,15 @@ class RefundFxTest(unittest.TestCase):
         self.assertEqual(server.store[out["id"]]["assetid"], "100")
         self.assertEqual(server.assets["100"]["money"], "1111.50")
 
+    def test_same_currency_refund_defaults_to_source_asset(self):
+        # 回归：服务端不带 assetid 时退款不入任何资产，必须显式提交原账资产
+        bill = dict(PLAIN_BILL, assetid="100", money="10.00")
+        server = _server([bill])
+        out = _client(server).create_refund(bill["id"], "3.00")
+        self.assertEqual(server.store[out["id"]]["assetid"], "100")
+        self.assertEqual(server.assets["100"]["money"], "1003.00")
+        self.assertTrue(out["balance_verified"])
+
 
 class EditFxTest(unittest.TestCase):
     def test_money_change_rescales_with_historical_rate(self):

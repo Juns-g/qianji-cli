@@ -134,6 +134,66 @@ qianji fx-audit [--asset 美元账户]  # 按账单重算余额 vs 实际余额�
 或历史录入口径（例如早期跨币种退款 `money` 记成了原币金额），本工具不下结论。确需校准时在官方 App 里直接改余额，
 或用 `asset-edit --money`，不要用记账去“凑”余额。
 
+### 对账写回：平账、批量计划、关联账单
+
+**平账 `balance-set`**：把资产调到目标余额（资产币种）。
+
+```bash
+qianji balance-set --asset 人民币卡 --to 1012.50                  # 默认 bill 模式：生成平账账单
+qianji balance-set --asset 美元账户 --to 480 --remark 对账单        # 外币资产按资产币种记
+qianji balance-set --asset 现金 --to 200 --mode silent             # 只改余额，不生成账单
+```
+
+- `--mode bill`（默认，同官方 App「改余额并生成账单」）：差额 >0 记收入、<0 记支出，`extra.flag=1`（不计收支），
+  备注 `平账(旧 ~ 新)` + `--remark`；外币资产按资产币种写；写后核验余额恰为目标值。`--category` 可指定分类。
+- `--mode silent`：`/asset/submit` 直接改余额，不生成账单；输出如实报告 `extra.initmoney` 是否被服务端改动。
+- 差额为 0 时什么都不做；dry-run 显示 旧余额 → 目标 / 差额 / 将提交的载荷。
+- `add`/`import` 新增 `--flag`（1 不计收支、2 不计预算、3 两者；import 也支持行内 `flag` 列）。
+
+**批量计划 `apply`**：每行一个 JSON 操作，字段名同 CLI 参数（`account_amount` 与 `account-amount` 均可）：
+
+```jsonl
+{"op": "add", "key": "2026-12-01-coffee", "money": "28.00", "category": "餐饮", "asset": "人民币卡", "remark": "咖啡"}
+{"op": "refund", "key": "r-123", "id": "<原支出ID>", "money": "45", "account_amount": "6.75"}
+{"op": "balance-set", "key": "bal-usd", "asset": "美元账户", "to": "480"}
+```
+
+```bash
+qianji apply plan.jsonl                       # 整份 dry-run：逐行载荷 + 预期余额变化 + 按资产汇总
+qianji apply plan.jsonl --confirm             # 串行执行，每笔复用各命令自身核验，结果写 journal
+qianji apply plan.jsonl --confirm --yes       # 计划里有 delete/refund-delete 时必须另加 --yes
+```
+
+- 支持的 op：`add edit delete refund refund-edit refund-delete transfer repay balance-set`。
+- journal 缺省在 state 目录 `apply-<计划名>.journal.jsonl`（`--journal` 可改）；重跑同一计划时跳过已成功的 key，
+  上次结果为 `unconfirmed`（已发写请求但未确认）或 `mismatch`（核验/余额不符）的 key 会停下要求人工处理，**绝不自动重试**；
+  人工确认后把该行 `status` 改为 `ok` 或删除该行再运行。
+- 任一笔失败或余额不符即停止（默认），并列出已完成/未执行清单；`--keep-going` 只对“未发出写请求就失败”的行继续。
+- 每笔 add 照常做 7 天同额同备注同日去重；每笔 `--confirm` 写入照常写审计日志。
+- dry-run 的预期余额变化是各行独立估算，不叠加前序操作（例如先 add 再 balance-set 时，后者的差额按当前余额算）。
+
+**已关联退款/报销的账单**：`edit` 现在允许只改 `--remark/--category/--date/--tags/--flag`（不改金额、资产、类型、币种、图片）。
+提交时实时回拉原账单并把 `extra` 中的 `rfds/bxs/refundsid/curr` 等关系字段**原样（含数字类型）**回写，回拉核验关系字段、
+金额、资产、类型不变，并对比写前写后全部资产余额不变。改金额/资产/类型仍报 `RELATED_BILL`。暂不支持改账本。
+
+**退款修改与删除**：
+
+```bash
+qianji refund-edit --id <退款ID> --money 35          # 改原币退款额；到账额按原退款比例缩放（或 --account-amount）
+qianji refund-edit --id <退款ID> --to-asset 现金 --account-amount 5.00 --remark 改到现金
+qianji refund-delete --id <退款ID> --confirm --yes   # 危险命令
+```
+
+- `refund-edit` 走 `/bill/refund2` 并在 `v` 里带 `billid`；累计可退按原币校验并排除本退款自身；核验退款行、父账 `rfds`、新旧到账资产余额。
+- `refund-delete` 用 `bill/syncall` dellist 删退款行，核验退款消失、到账资产余额回滚，并报告父账 `rfds` 是否由服务端同步移除
+  （`parent_rfds_cleaned`；作者账号实测服务端会同步移除，其他退款保留）。
+- `refund` 总是显式提交到账资产（缺省为原账资产）：服务端在 `refund2` 不带 `assetid` 时，退款不入任何资产（`assetid=-1`），
+  不会自动回到原账户。
+
+真实账号验收（v0.3.0，测试资产，验完全部删除）：`balance-set` bill 模式（CNY 收入/USD 支出）与 silent 模式（initmoney 不变）、
+已退款账单改备注（三笔退款关系与金额不变）、`refund-edit` 改到账资产与金额、`refund-delete`（父账 rfds 被服务端清理）、
+`apply` 失败即停 → 修计划重跑跳过已成功 key。
+
 ### 账单图片
 
 - `add --image PATH`（可重复，最多 6 张）；`edit --image PATH` 追加、`edit --clear-images` 清空（可同用：先清空再追加），
@@ -184,6 +244,8 @@ qianji currencies                               # 币种表与汇率
 qianji import --file bills.csv --asset 现金     # CSV 批量导入（见下；先 dry-run，再 --confirm）
 qianji bills --cache --month 2026-12            # 本地增量缓存读账单
 qianji audit --limit 10                         # 查看本机审计日志
+qianji balance-set --asset 现金 --to 200         # 平账（见下）
+qianji apply plan.jsonl                         # 批量计划（见下）
 qianji assets                                   # 资产账户与余额
 qianji asset-add --name 现金钱包 --money 100    # 新建资产（写入后自动核验）
 qianji asset-edit --id <资产ID> --money 250     # 改资产余额/名称等

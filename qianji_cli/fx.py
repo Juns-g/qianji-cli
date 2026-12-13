@@ -152,3 +152,30 @@ def recompute_balances(assets, bills):
             "diff_if_tv": format(slot["actual"] - computed - slot["tv_delta"], "f"),
         })
     return {"assets": rows, "unknown_types": unknown_types, "bad_rows": bad_rows}
+
+
+def bill_effects(bill):
+    """单笔账单对资产余额的预期影响：返回 [(asset_id, delta)]；类型未确认返回 None。
+
+    口径同 recompute_balances：0/5 减、1/20/21 加、2/3 两腿（手续费转出方多付、
+    优惠转入方多收、跨币种转入按 tv）。
+    """
+    t = str(bill.get("type"))
+    money = _dec(bill.get("money"))
+    if money is None:
+        return None
+    extra = _extra(bill)
+    if t in _OUT_TYPES:
+        return [(str(bill.get("assetid", "-1")), -money)]
+    if t in _IN_TYPES:
+        return [(str(bill.get("assetid", "-1")), money)]
+    if t in _TRANSFER_TYPES:
+        fee = _dec(extra.get("transfee"), Decimal("0"))
+        curr = extra.get("curr") if isinstance(extra.get("curr"), dict) else None
+        target = money + max(-fee, Decimal("0"))
+        if curr and curr.get("ts") and curr.get("tv") is not None \
+                and curr.get("ts") != curr.get("ss"):
+            target = _dec(curr.get("tv"), money)
+        return [(str(bill.get("fromid", "-1")), -(money + max(fee, Decimal("0")))),
+                (str(bill.get("targetid", "-1")), target)]
+    return None

@@ -340,11 +340,31 @@ class QianjiError(Exception):
         self.details = details
 
 
+class RawNum(str):
+    """JSON 数字的原始文本（str 子类）：行为与 str 完全一致，但记得自己来自
+    数字 token，回写时可原样输出为数字（保留 rfds/bxs 等关系字段的类型）。"""
+
+    __slots__ = ()
+
+
+def encode_preserving(value):
+    """把回拉结构原样编码回 JSON：RawNum 输出为数字 token，其余按 JSON 编码。"""
+    if isinstance(value, RawNum):
+        return str(value)
+    if isinstance(value, dict):
+        return "{" + ",".join(
+            f"{json.dumps(str(k), ensure_ascii=False)}:{encode_preserving(v)}"
+            for k, v in value.items()) + "}"
+    if isinstance(value, (list, tuple)):
+        return "[" + ",".join(encode_preserving(v) for v in value) + "]"
+    return json.dumps(value, ensure_ascii=False)
+
+
 def parse_upstream(text: str):
-    """无损解析：所有 JSON 数字先变字符串，避免大整数 ID 被 float/int 舍入后丢真。
-    注意 Python int 本身任意精度，parse_int=str 主要是统一口径并保住原始文本形式。"""
+    """无损解析：所有 JSON 数字先变字符串（RawNum），避免大整数 ID 被 float/int
+    舍入后丢真；RawNum 是 str 子类，同时记住原本是数字，便于原样回写。"""
     try:
-        return json.loads(text, parse_int=str, parse_float=str)
+        return json.loads(text, parse_int=RawNum, parse_float=RawNum)
     except Exception:
         raise QianjiError("UPSTREAM_FORMAT", "钱迹返回了无法解析的数据")
 
@@ -1416,7 +1436,7 @@ class QianjiClient:
     # ---------- 写入：新建账单（单笔/批量/外币） ----------
     def _prepare_bill(self, bookid, cateid, money, bill_type=0, remark="",
                       when=None, currency=None, base_money=None, tags=None,
-                      assetid="-1", images=None, account_amount=None):
+                      assetid="-1", images=None, account_amount=None, flag=None):
         """校验并组装一笔账单的提交规格。
 
         money 是来源币种金额（--currency 缺省 = 资产币种；不关联资产时 = 本位币）；
@@ -1465,7 +1485,18 @@ class QianjiClient:
             "curr": curr, "tags": tag_ids, "assetid": assetid,
             "images": list(images or []), "image_keys": [],
             "estimated": list(estimated),
+            "flag": None if flag in (None, "", 0, "0") else self._validate_flag(flag),
         }
+
+    @staticmethod
+    def _validate_flag(flag):
+        try:
+            value = int(flag)
+        except (TypeError, ValueError):
+            raise QianjiError("PARAM", "flag 须为 1（不计收支）、2（不计预算）或 3")
+        if value not in (1, 2, 3):
+            raise QianjiError("PARAM", "flag 须为 1（不计收支）、2（不计预算）或 3")
+        return value
 
     def _bill_json(self, spec, bill_id, now):
         # 数字字段必须是真正的 JSON 数字 token（长 ID 不能过 float）；
@@ -1497,9 +1528,9 @@ class QianjiClient:
             else:
                 parts.append(f"{json.dumps(key)}:"
                              + json.dumps([str(x) for x in value], ensure_ascii=False))
-        if spec.get("curr") or spec.get("tags") is not None:
+        if spec.get("curr") or spec.get("tags") is not None or spec.get("flag"):
             curr = spec.get("curr")
-            extra = ('"extra":{"flag":0,"tags":'
+            extra = ('"extra":{"flag":' + str(int(spec.get("flag") or 0)) + ',"tags":'
                      + json.dumps(spec.get("tags") or [], ensure_ascii=False)
                      + ',"transfee":0')
             if curr:
@@ -1701,6 +1732,10 @@ class QianjiClient:
                     f"money={bill.get('money')} ≠ {spec['amount']}")
         except (InvalidOperation, TypeError, ValueError):
             problems.append(f"money 回拉值无效：{bill.get('money')}")
+        if spec.get("flag"):
+            got_flag = str((bill.get("extra") or {}).get("flag"))
+            if got_flag != str(spec["flag"]):
+                problems.append(f"flag={got_flag} ≠ {spec['flag']}")
         if spec.get("image_keys"):
             got_images = [str(x) for x in (bill.get("images") or [])]
             if got_images != [str(x) for x in spec["image_keys"]]:
@@ -1866,7 +1901,8 @@ class QianjiClient:
 
     def create_bill(self, bookid, cateid, money, bill_type=0, remark="",
                     when=None, verify=True, currency=None, base_money=None,
-                    tags=None, assetid="-1", images=None, account_amount=None):
+                    tags=None, assetid="-1", images=None, account_amount=None,
+                    flag=None):
         """新建一笔普通账单（支出 0 / 收入 1 / 待报销 5）。
 
         currency 给出原币币种时 money 为原币金额：按币种表汇率换算成本位币
@@ -1878,7 +1914,7 @@ class QianjiClient:
         spec = self._prepare_bill(bookid, cateid, money, bill_type, remark,
                                   when, currency, base_money, tags=tags,
                                   assetid=assetid, images=images,
-                                  account_amount=account_amount)
+                                  account_amount=account_amount, flag=flag)
         if tags is not None:
             self._ensure_tag_enabled()
         return self._submit_bills([spec], verify=verify)[0]
@@ -1892,6 +1928,101 @@ class QianjiClient:
         if any(kw.get("tags") is not None for kw in bill_kwargs_list):
             self._ensure_tag_enabled()
         return self._submit_bills(specs, verify=True)
+
+    # ---------- 写入：平账（把资产调到目标余额） ----------
+    def balance_set(self, asset_id, target, mode="bill", cateids=None, when=None,
+                    remark=None, bookid="-1"):
+        """把资产余额调到 target（资产币种）。
+
+        mode="bill"：生成一笔平账账单补差额（差额 >0 收入、<0 支出，extra.flag=1
+        不计收支，备注「平账(旧 ~ 新)」+ 用户备注），写后核验余额恰为目标值。
+        与官方 App「改余额并生成账单」形态一致。cateids={0: 支出分类, 1: 收入分类}，
+        缺省 -1（服务端映射默认分类）。
+        mode="silent"：不生成账单，/asset/submit 直接改余额；核验余额并如实报告
+        extra.initmoney 是否被服务端改动。差额为 0 时什么都不做。
+        """
+        from decimal import Decimal, InvalidOperation
+
+        if mode not in ("bill", "silent"):
+            raise QianjiError("PARAM", "mode 只能是 bill 或 silent")
+        try:
+            goal = Decimal(str(target))
+        except InvalidOperation:
+            raise QianjiError("MONEY", "目标余额无效")
+        if goal != goal.quantize(Decimal("0.01")) or abs(goal) > Decimal("999999999.99"):
+            raise QianjiError("MONEY", "目标余额最多两位小数")
+        goal = goal.quantize(Decimal("0.01"))
+        before = self._asset_index(fresh=not self.dry_run)
+        asset_id = str(asset_id)
+        asset = before.get(asset_id)
+        if asset is None:
+            raise QianjiError("ASSET_NOT_FOUND", f"资产不存在：{asset_id}")
+        currency = self.asset_currency(asset_id, before)
+        old = Decimal(str(asset.get("money")))
+        diff = goal - old
+        result = {
+            "asset_id": asset_id, "asset_name": asset.get("name"), "currency": currency,
+            "mode": mode, "before": format(old, "f"), "target": format(goal, "f"),
+            "diff": format(diff, "f"),
+        }
+        if diff == 0:
+            result.update(changed=False, verified=True,
+                          message="当前余额已等于目标值，未做任何修改")
+            return result
+        note = f"{asset.get('name')}：{format(old, 'f')} → {format(goal, 'f')} {currency}（差额 {format(diff, 'f')}）"
+        if mode == "bill":
+            bill_type = 1 if diff > 0 else 0
+            text = f"平账({format(old, 'f')} ~ {format(goal, 'f')})"
+            if remark:
+                text += f" {remark}"
+            cateid = str((cateids or {}).get(bill_type, "-1"))
+            if self.dry_run:
+                self.dry_run_notes.append(
+                    f"平账（生成账单，flag=1 不计收支）{note}；"
+                    f"将记 {'收入' if bill_type == 1 else '支出'} {format(abs(diff), 'f')} {currency}")
+            created = self.create_bill(
+                bookid, cateid, format(abs(diff), "f"), bill_type=bill_type, remark=text,
+                when=when, assetid=asset_id, flag=1)
+            check = created.get("balance_check") or {}
+            final = check.get("after")
+            ok = final is not None and Decimal(str(final)) == goal
+            result.update(changed=True, bill_id=created["id"], bill_type=bill_type,
+                          remark=text, after=final, balance_verified=ok,
+                          verified=bool(created.get("verified")) and ok, bill=created)
+            if not ok:
+                result["reason"] = check.get("reason") or "写后余额不等于目标值"
+            return result
+        # silent：直接改资产余额
+        init_before = self._asset_initmoney(asset)
+        if self.dry_run:
+            self.dry_run_notes.append(f"平账（静默改余额，不生成账单）{note}")
+        self.submit_asset(asset_id=asset_id, money=format(goal, "f"))
+        after = self._asset_index(fresh=True).get(asset_id) or {}
+        final = Decimal(str(after.get("money")))
+        init_after = self._asset_initmoney(after)
+        result.update(
+            changed=True, after=format(final, "f"), balance_verified=final == goal,
+            verified=final == goal, initmoney_before=init_before,
+            initmoney_after=init_after,
+            initmoney_changed=(init_before != init_after) if None not in (
+                init_before, init_after) else None)
+        if final != goal:
+            raise QianjiError(
+                "WRITE_UNCONFIRMED", f"已提交改余额，但回拉余额 {format(final, 'f')} ≠ 目标 "
+                f"{format(goal, 'f')}，请核查（不要重试）", retryable=False)
+        return result
+
+    @staticmethod
+    def _asset_initmoney(asset):
+        extra = asset.get("extra")
+        if isinstance(extra, str) and extra.strip().startswith("{"):
+            try:
+                extra = json.loads(extra)
+            except ValueError:
+                extra = {}
+        if not isinstance(extra, dict) or extra.get("initmoney") is None:
+            return None
+        return str(extra.get("initmoney"))
 
     # ---------- 写入：转账与信用卡还款 ----------
     def create_transfer(self, bookid, from_id, target_id, money, fee=0,
@@ -2162,13 +2293,17 @@ class QianjiClient:
             pass
         return bills
 
-    def _find_raw_bill(self, bill_id):
-        """找原始账单：本命令读缓存 → 本地增量缓存 → 近期增量窗口 → 全量。"""
+    def _find_raw_bill(self, bill_id, live=False):
+        """找原始账单：本命令读缓存 → 本地增量缓存 → 近期增量窗口 → 全量。
+
+        live=True 时跳过本地文件缓存（文件缓存丢失了数字/字符串类型信息，
+        需要原样回写关系字段时必须实时回拉）。
+        """
         bill_id = str(bill_id)
         if bill_id in self._raw_bill_memo:
             return dict(self._raw_bill_memo[bill_id])
         found = None
-        cached = self._cache_pull()
+        cached = None if live else self._cache_pull()
         if cached is not None and bill_id in cached:
             found = cached[bill_id]
         if found is None:
@@ -2188,17 +2323,18 @@ class QianjiClient:
         self._raw_bill_memo[bill_id] = dict(found)
         return dict(found)
 
-    def _verify_pull(self, ids, bookids=None):
+    def _verify_pull(self, ids, bookids=None, optional=()):
         """写后核验回拉：先拉近 1 小时变更窗口，缺的再按账本全量回拉。
 
         返回 ({id: 归一化账单}, {已在增量里被删除的 id})。
         """
         ids = [str(x) for x in ids]
+        optional = {str(x) for x in optional}
         found, deleted = {}, set()
         window = self._window_pull(self.VERIFY_WINDOW_SECONDS)
         for raw in window["changes"]:
             rid = str(raw.get("id"))
-            if rid in ids:
+            if rid in ids or rid in optional:
                 found[rid] = normalize_bill(raw)
         for did in window["deletes"]:
             if str(did) in ids:
@@ -2282,6 +2418,18 @@ class QianjiClient:
         bill_id = str(bill_id)
         raw = self._find_raw_bill(bill_id)
         self._assert_own_bill(raw)
+        if self._bill_has_relations(raw):
+            funds = {"money": money, "bill_type": bill_type, "assetid": assetid,
+                     "account_amount": account_amount, "base_money": base_money,
+                     "image": add_images or None,
+                     "clear_images": clear_images or None}
+            touched = sorted(k for k, v in funds.items() if v not in (None, "", False))
+            if touched:
+                raise QianjiError(
+                    "RELATED_BILL",
+                    "已关联退款或报销的账单只能改备注/分类/日期/标签/flag，"
+                    f"不能改 {'、'.join(touched)}（会破坏关联金额）")
+            return self._update_related_bill(bill_id, cateid, remark, when, tags, flag)
         self.audit_before.append(dict(raw))
         # 服务端回拉会带展示字段（bookname 等），回填前统一剔除
         raw = {k: v for k, v in raw.items()
@@ -2448,6 +2596,106 @@ class QianjiClient:
                 exc.message += f"（图片已上传 key：{new_keys}，未自动重试）"
                 exc.args = (exc.message,)
             raise
+
+    # 关联退款/报销账单编辑时必须原样保留的 extra 之外的关系相关键由服务端维护；
+    # extra 里除 flag/tags 外一律原样回写（rfds/bxs/refundsid/baoxiaoed/curr 等）。
+    _EDITABLE_EXTRA_KEYS = ("flag", "tags")
+
+    def _update_related_bill(self, bill_id, cateid, remark, when, tags, flag):
+        """编辑已关联退款/报销的账单的非资金字段（备注/分类/日期/标签/flag）。
+
+        原始账单实时回拉（不用文件缓存，保住数字类型），同 ID status=2 提交，
+        extra 中的关系字段原样回写；回拉核验关系字段、金额、资产、类型不变，
+        且写前写后全部资产余额不变。
+        """
+        from decimal import Decimal
+
+        self._raw_bill_memo.pop(bill_id, None)
+        raw = self._find_raw_bill(bill_id, live=True)
+        self._assert_own_bill(raw)
+        self.audit_before.append(dict(raw))
+        raw = {k: v for k, v in raw.items()
+               if k not in ("bookname", "category", "asset", "user")}
+        unknown = set(raw) - self._KNOWN_BILL_KEYS - set(self._ASSET_DISPLAY_KEYS)
+        if unknown:
+            raise QianjiError("WRITE_SCENARIO", f"账单含未识别字段 {sorted(unknown)}，暂不支持编辑")
+        if int(raw.get("type", -1)) not in (0, 1, 5):
+            raise QianjiError("WRITE_SCENARIO", "只支持编辑支出/收入/待报销账单（退款单请用 refund-edit）")
+        extra = raw.get("extra") if isinstance(raw.get("extra"), dict) else {}
+        updated = dict(raw)
+        if cateid is not None:
+            updated["cateid"] = RawNum(str(int(cateid)))
+        if remark is not None:
+            updated["remark"] = remark
+        if when is not None:
+            updated["time"] = RawNum(str(int(when)))
+        new_extra = dict(extra)
+        if tags is not None:
+            if not isinstance(tags, (list, tuple)):
+                raise QianjiError("PARAM", "tags 须为标签 ID 列表")
+            self._check_tag_count([str(t) for t in tags])
+            self._ensure_tag_enabled()
+            new_extra["tags"] = [str(t) for t in tags]
+        if flag is not None:
+            new_extra["flag"] = RawNum(str(int(flag)))
+        sent_tags = [str(t) for t in (new_extra.get("tags") or [])]
+        self._check_tag_count(sent_tags)
+        updated["extra"] = new_extra
+        updated["tags"] = sent_tags
+        updated["updatetime"] = RawNum(str(int(time.time())))
+        updated["status"] = RawNum("2")
+        payload = '{"bills":{"changelist":[' + encode_preserving(updated) + "]}}"
+        before_assets = self._asset_index(fresh=not self.dry_run)
+        data = self.call("/bill/syncall", {"v": payload})
+        self._check_sync_result(data, "update_ids", bill_id)
+        found, _deleted = self._verify_pull([bill_id], [str(raw.get("bookid"))])
+        b = found.get(bill_id)
+        if b is None:
+            raise QianjiError("WRITE_UNCONFIRMED", "上游接受了修改，但回拉未查到这笔账单，请核查",
+                              accepted_ids=[bill_id], retryable=False)
+        problems = []
+        for key in ("money", "assetid", "type", "bookid"):
+            want, got = raw.get(key, "-1" if key == "assetid" else None), b.get(key)
+            if key == "money":
+                if Decimal(str(got)) != Decimal(str(want)):
+                    problems.append(f"money {got} ≠ {want}")
+            elif str(got) != str(want):
+                problems.append(f"{key} {got} ≠ {want}")
+        got_extra = b.get("extra") if isinstance(b.get("extra"), dict) else {}
+        for key in sorted(set(extra) | set(got_extra)):
+            if key in self._EDITABLE_EXTRA_KEYS:
+                continue
+            if encode_preserving(got_extra.get(key)).replace('"', "") != \
+                    encode_preserving(extra.get(key)).replace('"', ""):
+                problems.append(f"关系字段 extra.{key} 回拉后变化")
+        if remark is not None and str(b.get("remark") or "") != remark:
+            problems.append("备注未生效")
+        if cateid is not None and str(cateid) != "-1" and str(b.get("cateid")) != str(cateid):
+            problems.append("分类未生效")
+        if when is not None and str(b.get("time")) != str(int(when)):
+            problems.append("日期未生效")
+        if [str(t) for t in (got_extra.get("tags") or [])] != sent_tags:
+            problems.append("标签未生效")
+        if flag is not None and str(got_extra.get("flag")) != str(int(flag)):
+            problems.append("flag 未生效")
+        after_assets = self._asset_index(fresh=True)
+        moved = sorted(
+            aid for aid in set(before_assets) | set(after_assets)
+            if str((before_assets.get(aid) or {}).get("money")) !=
+            str((after_assets.get(aid) or {}).get("money")))
+        if moved:
+            problems.append("资产余额发生变化：" + ",".join(moved))
+        if problems:
+            raise QianjiError(
+                "WRITE_UNCONFIRMED", "关联账单已提交修改，但核验发现异常（不要重试，请核查）："
+                + "；".join(problems), accepted_ids=[bill_id], retryable=False)
+        return {
+            "id": bill_id, "bookid": str(b.get("bookid")), "money": b["money"],
+            "cateid": b.get("cateid"), "type": b["type"], "remark": b.get("remark"),
+            "time": b.get("time"), "assetid": str(b.get("assetid", "-1")),
+            "relations_preserved": True, "balances_unchanged": True,
+            "balance_verified": True, "verified": True,
+        }
 
     def _finish_update(self, bill_id, raw, updated, payload, money, cateid,
                        bill_type, remark, sent_tags, sent_flag, new_asset,
@@ -6036,6 +6284,121 @@ class QianjiClient:
                 children.append(r)
         return children
 
+    def _refund_plan(self, source, sv, dest, assets, account_amount=None,
+                     estimate=False, base_money=None, exclude_id=None, hint=None):
+        """退款金额规划（新建/修改共用）。
+
+        sv：原消费币种退款额；dest：到账资产 ID（-1 = 不关联）；exclude_id：
+        修改既有退款时排除其自身的已退额；hint：{"tv","bv"} 修改时按原退款
+        的历史比例缩放得到的缺省值（同一到账资产且未给 account_amount 时用）。
+        """
+        from decimal import Decimal
+
+        base = self.base_currency()
+        source_id = str(source.get("id"))
+        extra = source.get("extra") if isinstance(source.get("extra"), dict) else {}
+        source_curr = extra.get("curr") if isinstance(extra.get("curr"), dict) else None
+        source_asset = str(source.get("assetid", "-1"))
+        source_asset_cur = (self.asset_currency(source_asset, assets)
+                            if source_asset in assets else None)
+        original = str(source_curr.get("ss")) if source_curr else (source_asset_cur or base)
+        total = (Decimal(str(source_curr.get("sv"))) if source_curr
+                 else Decimal(str(source.get("money"))))
+        rfds = extra.get("rfds") if isinstance(extra.get("rfds"), dict) else {}
+        refunded = Decimal("0")
+        for child in self._refund_children(source_id, rfds):
+            if exclude_id is not None and str(child.get("id")) == str(exclude_id):
+                continue
+            cextra = child.get("extra") if isinstance(child.get("extra"), dict) else {}
+            ccurr = cextra.get("curr") if isinstance(cextra.get("curr"), dict) else None
+            refunded += Decimal(str(ccurr.get("sv") if ccurr else child.get("money")))
+        if sv + refunded > total:
+            raise QianjiError(
+                "REFUND_AMOUNT",
+                f"退款金额超过剩余可退（原支出 {format(total, 'f')} {original}，"
+                f"其他退款已退 {format(refunded, 'f')} {original}）")
+        if dest != "-1" and dest not in assets:
+            raise QianjiError("ASSET_NOT_FOUND", f"到账资产不存在：{dest}")
+        dest_cur = self.asset_currency(dest, assets) if dest != "-1" else base
+        acct = None if account_amount in (None, "") else self._validate_money(account_amount)
+        hint = hint or {}
+        estimated = []
+        if original == dest_cur:
+            if acct is not None and acct != sv:
+                raise QianjiError("CURRENCY", "原币与到账资产同币种时 --account-amount 必须等于 --money")
+            tv = sv
+        elif acct is not None:
+            tv = acct
+        elif hint.get("tv") is not None:
+            tv = Decimal(str(hint["tv"]))
+        elif estimate:
+            tv = self.fx_convert(sv, original, dest_cur)
+            estimated.append("tv")
+        else:
+            raise QianjiError(
+                "ACCOUNT_AMOUNT_REQUIRED",
+                f"原消费币种 {original} → 到账资产 {dest_cur}：请用 --account-amount 给出到账实际金额，"
+                "或加 --estimate 按汇率估算")
+        if tv <= 0:
+            raise QianjiError(
+                "ACCOUNT_AMOUNT_REQUIRED",
+                "按原比例换算后的到账金额为 0，请用 --account-amount 给出到账实际金额")
+        currency = None
+        if original != base or dest_cur != base:
+            if dest_cur == base:
+                bv = tv
+            elif original == base:
+                bv = sv
+            elif base_money not in (None, ""):
+                bv = self._validate_money(base_money)
+            elif hint.get("bv") is not None:
+                bv = Decimal(str(hint["bv"]))
+            else:
+                bv = self.fx_convert(sv, original, base)
+                estimated.append("bv")
+            currency = {"ss": original, "sv": sv, "ts": dest_cur, "tv": tv,
+                        "bs": base, "bv": bv}
+        return {"original": original, "total": total, "refunded_others": refunded,
+                "dest": dest, "dest_cur": dest_cur, "tv": tv, "currency": currency,
+                "estimated": estimated, "rfds_before": {str(k) for k in rfds}}
+
+    @staticmethod
+    def _refund_inner(plan, ts, remark, billid=None, tags=None, force_asset=False):
+        inner = "{"
+        if billid is not None:
+            inner += '"billid":%s,' % int(billid)
+        inner += '"money":%s,"time":%d' % (format(plan["tv"], "f"), int(ts))
+        if remark:
+            inner += ',"remark":' + json.dumps(remark, ensure_ascii=False)
+        if (force_asset or plan["currency"] is not None) and plan["dest"] != "-1":
+            inner += ',"assetid":%s' % int(plan["dest"])
+        if tags:
+            inner += ',"tags":' + json.dumps([str(t) for t in tags], ensure_ascii=False)
+        if plan["currency"] is not None:
+            inner += ',"currency":' + QianjiClient.curr_json(plan["currency"])
+        return inner + "}"
+
+    def _refund_result(self, child, source_id, plan, sv, rows):
+        child_id = child["id"]
+        parent = next((r for r in rows if str(r.get("id")) == source_id), None)
+        parent_rfds = ((parent or {}).get("extra") or {}).get("rfds") if parent else None
+        currency = plan["currency"]
+        return {
+            "id": child_id, "source_id": source_id, "money": child["money"],
+            "type": 20, "remark": child.get("remark", ""), "time": child.get("time", 0),
+            "to_asset": plan["dest"], "original_currency": plan["original"],
+            "original_amount": format(sv, "f"), "account_currency": plan["dest_cur"],
+            "account_amount": format(plan["tv"], "f"),
+            "currency": ({k: (v if isinstance(v, str) else format(v, "f"))
+                          for k, v in currency.items()} if currency else None),
+            "estimated": bool(plan["estimated"]), "estimated_fields": plan["estimated"],
+            "parent_rfds_linked": (child_id in {str(k) for k in parent_rfds}
+                                   if isinstance(parent_rfds, dict) else None),
+            "parent_rfds_value": (parent_rfds.get(child_id) if isinstance(parent_rfds, dict)
+                                  else None),
+            "verified": True,
+        }
+
     def create_refund(self, source_id, money, remark=None, when=None,
                       to_asset=None, account_amount=None, estimate=False,
                       base_money=None):
@@ -6056,71 +6419,16 @@ class QianjiClient:
         self._assert_own_bill(raw)
         if int(raw.get("type", -1)) != 0:
             raise QianjiError("REFUND_TYPE", "只能对普通支出账单退款")
-        base = self.base_currency()
-        extra = raw.get("extra") if isinstance(raw.get("extra"), dict) else {}
-        source_curr = extra.get("curr") if isinstance(extra.get("curr"), dict) else None
-        source_asset = str(raw.get("assetid", "-1"))
         assets = self._asset_index(fresh=not self.dry_run)
-        source_asset_cur = (self.asset_currency(source_asset, assets)
-                            if source_asset in assets else None)
-        original = str(source_curr.get("ss")) if source_curr else (source_asset_cur or base)
-        total = Decimal(str(source_curr.get("sv"))) if source_curr else Decimal(str(raw.get("money")))
-        rfds = extra.get("rfds") if isinstance(extra.get("rfds"), dict) else {}
-        refunded = Decimal("0")
-        for child in self._refund_children(source_id, rfds):
-            cextra = child.get("extra") if isinstance(child.get("extra"), dict) else {}
-            ccurr = cextra.get("curr") if isinstance(cextra.get("curr"), dict) else None
-            refunded += Decimal(str(ccurr.get("sv") if ccurr else child.get("money")))
-        if amount + refunded > total:
-            raise QianjiError(
-                "REFUND_AMOUNT",
-                f"退款金额超过剩余可退（原支出 {format(total, 'f')} {original}，"
-                f"已退 {format(refunded, 'f')} {original}）")
-        dest = str(to_asset) if to_asset not in (None, "") else source_asset
-        if dest != "-1" and dest not in assets:
-            raise QianjiError("ASSET_NOT_FOUND", f"到账资产不存在：{dest}")
-        dest_cur = self.asset_currency(dest, assets) if dest != "-1" else base
-        acct = None if account_amount in (None, "") else self._validate_money(account_amount)
-        estimated = []
-        if original == dest_cur:
-            if acct is not None and acct != amount:
-                raise QianjiError("CURRENCY", "原币与到账资产同币种时 --account-amount 必须等于 --money")
-            tv = amount
-        elif acct is not None:
-            tv = acct
-        elif estimate:
-            tv = self.fx_convert(amount, original, dest_cur)
-            estimated.append("tv")
-        else:
-            raise QianjiError(
-                "ACCOUNT_AMOUNT_REQUIRED",
-                f"原消费币种 {original} → 到账资产 {dest_cur}：请用 --account-amount 给出到账实际金额，"
-                "或加 --estimate 按汇率估算")
-        currency = None
-        if original != base or dest_cur != base:
-            if dest_cur == base:
-                bv = tv
-            elif original == base:
-                bv = amount
-            elif base_money not in (None, ""):
-                bv = self._validate_money(base_money)
-            else:
-                bv = self.fx_convert(amount, original, base)
-                estimated.append("bv")
-            currency = {"ss": original, "sv": amount, "ts": dest_cur, "tv": tv,
-                        "bs": base, "bv": bv}
+        dest = str(to_asset) if to_asset not in (None, "") else str(raw.get("assetid", "-1"))
+        plan = self._refund_plan(raw, amount, dest, assets, account_amount=account_amount,
+                                 estimate=estimate, base_money=base_money)
         ts = int(when) if when is not None else int(time.time())
-        inner = '{"money":%s,"time":%d' % (format(tv, "f"), ts)
-        if remark:
-            inner += ',"remark":' + json.dumps(remark, ensure_ascii=False)
-        if to_asset not in (None, "") or currency is not None:
-            inner += ',"assetid":%s' % int(dest)
-        if currency is not None:
-            inner += ',"currency":' + self.curr_json(currency)
-        inner += "}"
-        before_rfds = {str(k) for k in rfds}
-        before_balance = assets if dest != "-1" else None
+        # 服务端不会把到账资产默认为原账资产：不带 assetid 时退款行 assetid=-1、不入任何账户
+        # （2026-12-13 实测），所以有到账资产时总是显式提交。
+        inner = self._refund_inner(plan, ts, remark, force_asset=True)
         self.call("/bill/refund2", {"did": source_id, "v": inner})
+        tv = plan["tv"]
         window = self._window_pull(self.VERIFY_WINDOW_SECONDS)
         rows = list(window["changes"])
         child = None
@@ -6128,7 +6436,7 @@ class QianjiClient:
             for b in rows:
                 bextra = b.get("extra") if isinstance(b.get("extra"), dict) else {}
                 if str(b.get("type")) == "20" and str(bextra.get("refundsid")) == source_id \
-                        and str(b.get("id")) not in before_rfds \
+                        and str(b.get("id")) not in plan["rfds_before"] \
                         and Decimal(str(b.get("money"))) == tv:
                     child = b
             if child is not None or attempt:
@@ -6137,39 +6445,172 @@ class QianjiClient:
         if child is None:
             raise QianjiError("WRITE_UNCONFIRMED", "退款已提交，但回拉未查到退款账单，请核查后再重试")
         child = normalize_bill(child)
-        child_id = child["id"]
-        if currency is not None:
-            issues = self.curr_problems((child.get("extra") or {}).get("curr"), currency)
+        if plan["currency"] is not None:
+            issues = self.curr_problems((child.get("extra") or {}).get("curr"), plan["currency"])
             if issues:
                 raise QianjiError(
                     "WRITE_UNCONFIRMED", "退款已落账，但回拉的币种金额与提交不一致：" + "；".join(issues),
-                    accepted_ids=[child_id], retryable=False)
-        parent = next((r for r in rows if str(r.get("id")) == source_id), None)
-        parent_rfds = ((parent or {}).get("extra") or {}).get("rfds") if parent else None
-        result = {
-            "id": child_id, "source_id": source_id, "money": child["money"],
-            "type": 20, "remark": child.get("remark", ""), "time": child.get("time", 0),
-            "to_asset": dest, "original_currency": original,
-            "original_amount": format(amount, "f"), "account_currency": dest_cur,
-            "account_amount": format(tv, "f"),
-            "currency": ({k: (v if isinstance(v, str) else format(v, "f"))
-                          for k, v in currency.items()} if currency else None),
-            "estimated": bool(estimated), "estimated_fields": estimated,
-            "parent_rfds_linked": (child_id in {str(k) for k in parent_rfds}
-                                   if isinstance(parent_rfds, dict) else None),
-            "parent_rfds_value": (parent_rfds.get(child_id) if isinstance(parent_rfds, dict)
-                                  else None),
-            "verified": True,
-        }
-        if before_balance is not None:
+                    accepted_ids=[child["id"]], retryable=False)
+        result = self._refund_result(child, source_id, plan, amount, rows)
+        if str(child.get("assetid", "-1")) != dest:
+            raise QianjiError(
+                "WRITE_UNCONFIRMED",
+                f"退款已落账，但到账资产为 {child.get('assetid')}（预期 {dest}），请核查",
+                accepted_ids=[child["id"]], retryable=False)
+        if dest != "-1":
             checks = self._check_balances(
-                # 退款到账按 currency.tv（v.money 与 tv 一致）；2026-12-13 跨币种实测：
-                # v.money=0.01、tv=0.08 时到账资产 +0.08，故按 tv 精确核验
-                before_balance, {dest: {"delta": tv, "reasons": [],
-                                        "tentative": False}},
-                accepted_ids=[child_id])
+                # 到账资产按 currency.tv（= v.money）入账；2026-12-13 跨币种实测通过
+                assets, {dest: {"delta": tv, "reasons": [], "tentative": False}},
+                accepted_ids=[child["id"]])
             result["balance_checks"] = checks
             result["balance_verified"] = all(c["verified"] for c in checks)
+        return result
+
+    def _load_refund(self, refund_id):
+        refund = self._find_raw_bill(str(refund_id), live=True)
+        self._assert_own_bill(refund)
+        extra = refund.get("extra") if isinstance(refund.get("extra"), dict) else {}
+        if str(refund.get("type")) != "20" or not extra.get("refundsid"):
+            raise QianjiError("REFUND_TYPE", "只能对退款账单（type=20，带 refundsid）操作")
+        source_id = str(extra.get("refundsid"))
+        source = self._find_raw_bill(source_id, live=True)
+        self._assert_own_bill(source)
+        return refund, source
+
+    def refund_edit(self, refund_id, money=None, to_asset=None, account_amount=None,
+                    estimate=False, base_money=None, when=None, remark=None):
+        """修改既有退款：/bill/refund2（did=原账单）且 v 带 billid=退款 ID。
+
+        money 为原消费币种退款额（缺省沿用原退款）；累计可退按原币校验并排除
+        本退款自身；同一到账资产且未给 account_amount 时，到账金额按原退款比例缩放。
+        核验：退款行 money/time/assetid/remark/curr、父账 rfds 仍关联，新旧到账资产余额。
+        """
+        from decimal import Decimal
+
+        refund_id = str(refund_id)
+        refund, source = self._load_refund(refund_id)
+        self.audit_before.append(dict(refund))
+        source_id = str(source.get("id"))
+        rextra = refund.get("extra") if isinstance(refund.get("extra"), dict) else {}
+        rcurr = rextra.get("curr") if isinstance(rextra.get("curr"), dict) else None
+        old_sv = Decimal(str(rcurr.get("sv") if rcurr else refund.get("money")))
+        old_money = Decimal(str(refund.get("money")))
+        sv = self._validate_money(money) if money not in (None, "") else old_sv
+        old_dest = str(refund.get("assetid", "-1"))
+        dest = str(to_asset) if to_asset not in (None, "") else old_dest
+        assets = self._asset_index(fresh=not self.dry_run)
+        hint = {}
+        if dest == old_dest and account_amount in (None, ""):
+            hint["tv"] = self.fx_rescale(old_money, old_sv, sv)
+            if rcurr and rcurr.get("bv") is not None:
+                hint["bv"] = self.fx_rescale(rcurr["bv"], old_sv, sv)
+        plan = self._refund_plan(source, sv, dest, assets, account_amount=account_amount,
+                                 estimate=estimate, base_money=base_money,
+                                 exclude_id=refund_id, hint=hint)
+        ts = int(when) if when is not None else int(refund.get("time"))
+        text = remark if remark is not None else str(refund.get("remark") or "")
+        tags = [str(t) for t in (rextra.get("tags") or [])]
+        inner = self._refund_inner(plan, ts, text, billid=refund_id, tags=tags,
+                                   force_asset=True)
+        self.call("/bill/refund2", {"did": source_id, "v": inner})
+        found, deleted = self._verify_pull([refund_id], [str(refund.get("bookid"))],
+                                           optional=[source_id])
+        child = found.get(refund_id)
+        if child is None:
+            raise QianjiError("WRITE_UNCONFIRMED", "退款修改已提交，但回拉未查到该退款，请核查",
+                              accepted_ids=[refund_id], retryable=False)
+        problems = []
+        if Decimal(str(child.get("money"))) != plan["tv"]:
+            problems.append(f"money {child.get('money')} ≠ {format(plan['tv'], 'f')}")
+        if str(child.get("time")) != str(ts):
+            problems.append("time 未生效")
+        if str(child.get("assetid", "-1")) != dest:
+            problems.append(f"assetid {child.get('assetid')} ≠ {dest}")
+        if str(child.get("remark") or "") != text:
+            problems.append("备注未生效")
+        if str((child.get("extra") or {}).get("refundsid")) != source_id:
+            problems.append("退款与原账单的关联变化")
+        if plan["currency"] is not None:
+            problems += self.curr_problems((child.get("extra") or {}).get("curr"),
+                                           plan["currency"])
+        if problems:
+            raise QianjiError("WRITE_UNCONFIRMED", "退款修改已提交，但回拉不一致（不要重试）："
+                              + "；".join(problems), accepted_ids=[refund_id], retryable=False)
+        parent = found.get(source_id)
+        rows = [parent] if parent is not None else []
+        result = self._refund_result(child, source_id, plan, sv, rows)
+        result["previous"] = {"money": format(old_money, "f"), "asset": old_dest,
+                              "original_amount": format(old_sv, "f")}
+        expectations = {}
+        for aid, delta, soft in ((old_dest, -old_money, False),
+                                 (dest, plan["tv"], False)):
+            if aid == "-1":
+                continue
+            slot = expectations.setdefault(aid, {"delta": Decimal("0"), "reasons": [],
+                                                 "tentative": False})
+            slot["delta"] += delta
+            slot["tentative"] = slot["tentative"] or soft
+        expectations = {k: v for k, v in expectations.items() if v["delta"] != 0}
+        if expectations:
+            checks = self._check_balances(assets, expectations, accepted_ids=[refund_id])
+            result["balance_checks"] = checks
+            result["balance_verified"] = all(c["verified"] for c in checks)
+        return result
+
+    def refund_delete(self, refund_id):
+        """删除一条退款（syncall dellist），核验退款行消失、父账 rfds 是否移除该退款、
+        到账资产余额回滚。父账 rfds 是否由服务端同步清理尚未在真实账号确认，
+        结果里以 parent_rfds_cleaned 如实报告。"""
+        from decimal import Decimal
+
+        refund_id = str(refund_id)
+        refund, source = self._load_refund(refund_id)
+        self.audit_before.append(dict(refund))
+        self.audit_before.append(dict(source))
+        source_id = str(source.get("id"))
+        sextra = source.get("extra") if isinstance(source.get("extra"), dict) else {}
+        rfds_before = sextra.get("rfds") if isinstance(sextra.get("rfds"), dict) else {}
+        dest = str(refund.get("assetid", "-1"))
+        assets = self._asset_index(fresh=not self.dry_run) if dest != "-1" else None
+        money = Decimal(str(refund.get("money")))
+        data = self.call("/bill/syncall", {"v": f'{{"bills":{{"dellist":[{refund_id}]}}}}'})
+        self._check_sync_result(data, "del_ids", refund_id)
+        # 父账作为可选项：近 1 小时没被修改就不在增量里，此时 rfds 必然未变。
+        found, _deleted = self._verify_pull([refund_id], [str(source.get("bookid"))],
+                                            optional=[source_id])
+        if refund_id in found:
+            raise QianjiError("WRITE_UNCONFIRMED", "上游接受了删除，但回拉仍能查到这笔退款，请核查",
+                              accepted_ids=[refund_id], retryable=False)
+        parent = found.get(source_id)
+        if parent is None:
+            parent = normalize_bill(source)  # 未被修改：沿用删除前的原账单
+        prfds = ((parent or {}).get("extra") or {}).get("rfds") if parent else None
+        cleaned = None
+        if parent is not None:
+            cleaned = refund_id not in {str(k) for k in (prfds or {})} \
+                if isinstance(prfds, dict) or prfds in (None, "", []) else None
+        others_kept = None
+        if isinstance(prfds, dict) or prfds in (None, "", []):
+            others_kept = {str(k) for k in rfds_before if str(k) != refund_id} <= \
+                {str(k) for k in (prfds or {})}
+        result = {
+            "id": refund_id, "source_id": source_id, "money": format(money, "f"),
+            "to_asset": dest, "deleted": True, "verified": True,
+            "parent_rfds_had_refund": refund_id in {str(k) for k in rfds_before},
+            "parent_rfds_cleaned": cleaned, "other_refunds_kept": others_kept,
+        }
+        if cleaned is False:
+            result["warning"] = ("退款已删除，但原账单 extra.rfds 仍记录该退款（服务端未同步清理），"
+                                 "原账单可退额可能被占用，请在 App 里核对")
+        if assets is not None:
+            try:
+                checks = self._check_balances(assets, {dest: {
+                    "delta": -money, "reasons": [], "tentative": False}},
+                    accepted_ids=[refund_id])
+            except QianjiError as exc:
+                checks = list((exc.details or {}).get("balance_checks") or [])
+            result["balance_checks"] = checks
+            result["balance_verified"] = bool(checks) and all(c["verified"] for c in checks)
         return result
 
     def upgrade_reimbursement(self):

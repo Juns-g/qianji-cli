@@ -8,7 +8,7 @@ description: >-
   非钱迹账本，或未安装本 CLI 的纯咨询场景。
 metadata:
   author: "Juns-g（派生自 BerBai/qianji-mcp 的 skill）"
-  version: "0.2.0"
+  version: "0.3.0"
 ---
 
 # qianji CLI 使用手册
@@ -99,6 +99,15 @@ metadata:
 - 不加 `--confirm` 时 `import` 只预演整批载荷；加 `--confirm` 才真实创建账单。
 - `import` 会在写入前做整表校验，校验不通过则整体放弃（不会进入写入阶段）。
 
+## 6.5 对账写回
+
+- **平账**：`balance-set --asset X --to <目标余额>`；默认生成 `flag=1` 平账账单（备注 `平账(旧 ~ 新)`），
+  `--mode silent` 只改余额不记账。先 dry-run 把“旧余额 → 目标 / 差额”给用户确认。
+- **批量**：多笔写入优先写成 JSONL 计划用 `apply plan.jsonl` 先整份 dry-run，用户确认后 `--confirm`；
+  含删除时另加 `--yes`。遇到 `blocked`/`unconfirmed`/`mismatch` 不要改 journal 绕过，先让用户核查。
+- **已退款/报销的账单**：只能改备注/分类/日期/标签/flag；改金额请改退款本身（`refund-edit`），
+  删退款用 `refund-delete`（危险命令），并把输出里的 `parent_rfds_cleaned` 如实告诉用户。
+
 ## 7. 常见语义坑
 
 - **`budget-set`**：底层 `/budget/submitv2` 是全量替换接口，但 `qianji budget-set` 会自动先拉取
@@ -125,7 +134,7 @@ metadata:
 ## 8. 命令索引
 
 - 命令全集以 `qianji --help` 为准；高级/维护命令以 `qianji advanced --help` 为准。
-- 常用入口：`status` `books` `bills` `categories` `budget` `add` `import` `edit` `delete` `stats` `audit`。
+- 常用入口：`status` `books` `bills` `categories` `budget` `add` `import` `edit` `delete` `stats` `audit` `balance-set` `apply` `refund-edit` `refund-delete`。
 - skill 自身管理：
   - `skill path` / `skill print`：查看随包路径 / 输出内容。
   - `skill install [--method auto|link|copy] [--force] [--target DIR]`：

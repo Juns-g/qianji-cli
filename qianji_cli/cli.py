@@ -21,6 +21,7 @@
 """
 import argparse
 import getpass
+import io
 import json
 import os
 import re
@@ -30,6 +31,7 @@ import sys
 import time
 import tempfile
 import unicodedata
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 
 from . import fx as fx_mod
@@ -99,7 +101,7 @@ _WRITE_COMMANDS = frozenset({
     "installment-prepay", "installment-create", "card-add", "card-edit",
     "card-delete", "card-reorder", "category-reorder", "import-file",
     "import-delete-pack", "asset-statend", "profile-update", "budget-set",
-    "budget-delete",
+    "budget-delete", "balance-set", "refund-edit", "refund-delete", "apply",
 })
 
 DUPLICATE_WINDOW_DAYS = 7
@@ -118,7 +120,7 @@ _DANGEROUS_COMMANDS = frozenset({
     "tag-archive", "upgrade-reimbursement", "cancel-reimburse",
     "saving-cancel-deposit", "saving-delete", "repeat-delete",
     "repeat-reset", "installment-delete", "installment-prepay",
-    "card-delete", "import-delete-pack", "import-file", "import",
+    "card-delete", "import-delete-pack", "import-file", "import", "refund-delete",
     "loan-finish", "book-invite-code", "book-info-by-code",
 })
 
@@ -1090,6 +1092,7 @@ def cmd_add(client, args):
         assetid=str(asset["id"]) if asset else "-1",
         images=images or None,
         account_amount=getattr(args, "account_amount", None),
+        flag=getattr(args, "flag", None),
     )
     created["category_name"] = cate.get("name")
     created["bookid"] = bookid
@@ -1399,6 +1402,8 @@ def cmd_import(client, args):
                         "when": _date_when(str(row.get("date") or "").strip() or None),
                         "currency": currency, "base_money": base_money,
                         "account_amount": str(row.get("account_amount") or "").strip() or None,
+                        "flag": (str(row.get("flag") or "").strip()
+                                 or getattr(args, "flag", None)) or None,
                     })
                 except QianjiError as exc:
                     errors.append(f"第 {i} 行：{exc}")
@@ -1821,6 +1826,67 @@ def cmd_refund(client, args):
     for check in out.get("balance_checks") or []:
         human += f"\n到账资产 {check.get('asset_name') or check.get('asset_id')}" + \
             _balance_text(check)
+    emit(args, out, human)
+    return 0
+
+
+def cmd_balance_set(client, args):
+    asset = _resolve_asset(client, args.asset)
+    cateids = {}
+    if getattr(args, "category", None):
+        for bill_type in (0, 1):
+            try:
+                cateids[bill_type] = str(client.resolve_category("-1", args.category, bill_type)["id"])
+            except QianjiError:
+                pass
+        if not cateids:
+            raise QianjiError("CATEGORY", f"找不到分类「{args.category}」")
+    out = client.balance_set(
+        asset["id"], args.to, mode=args.mode, cateids=cateids,
+        when=_date_when(args.date), remark=args.remark)
+    if not out.get("changed"):
+        human = f"{out['asset_name']}：余额已是 {out['target']} {out['currency']}，无需平账"
+    elif out["mode"] == "bill":
+        human = (f"已平账并核验：{out['asset_name']} {out['before']} → {out.get('after')} "
+                 f"{out['currency']}｜差额 {out['diff']}｜平账账单 {out['bill_id']}（flag=1 不计收支）")
+        if not out.get("balance_verified"):
+            human += f"\n⚠ 余额未核验通过：{out.get('reason')}"
+    else:
+        human = (f"已静默改余额并核验：{out['asset_name']} {out['before']} → {out['after']} "
+                 f"{out['currency']}（未生成账单）｜initmoney {out.get('initmoney_before')} → "
+                 f"{out.get('initmoney_after')}"
+                 + ("（服务端改动了 initmoney）" if out.get("initmoney_changed") else ""))
+    emit(args, out, human)
+    return 0
+
+
+def cmd_refund_edit(client, args):
+    to_asset = None
+    if getattr(args, "to_asset", None) not in (None, ""):
+        to_asset = str(_resolve_asset(client, args.to_asset)["id"])
+    out = client.refund_edit(
+        args.id, money=args.money, to_asset=to_asset,
+        account_amount=args.account_amount, estimate=bool(args.estimate),
+        base_money=args.base_money, when=_date_when(args.date), remark=args.remark)
+    prev = out.get("previous") or {}
+    human = (f"已修改退款并核验：原币 {prev.get('original_amount')} → {out['original_amount']} "
+             f"{out['original_currency']}｜到账 {prev.get('money')} → {out['account_amount']} "
+             f"{out['account_currency']}｜退款 ID {out['id']}")
+    for check in out.get("balance_checks") or []:
+        human += f"\n资产 {check.get('asset_name') or check.get('asset_id')}" + _balance_text(check)
+    emit(args, out, human)
+    return 0
+
+
+def cmd_refund_delete(client, args):
+    out = client.refund_delete(args.id)
+    human = f"已删除退款 {out['id']}（{out['money']}）｜原账单 {out['source_id']}"
+    if out.get("parent_rfds_cleaned") is True:
+        human += "｜原账单退款关系已移除"
+    elif out.get("parent_rfds_cleaned") is False:
+        human += "\n⚠ " + out.get("warning", "原账单 rfds 仍含该退款")
+    for check in out.get("balance_checks") or []:
+        human += f"\n资产 {check.get('asset_name') or check.get('asset_id')}" + _balance_text(check)
     emit(args, out, human)
     return 0
 
@@ -2798,6 +2864,16 @@ def build_parser():
     sp.add_argument("--json", action="store_true")
     sp.set_defaults(fn=cmd_fx_audit)
 
+    sp = sub.add_parser("apply", help="按 JSONL 计划文件批量写（缺省整份 dry-run；--confirm 串行执行并写 journal）")
+    sp.add_argument("plan", help="计划文件：每行 {\"op\": \"add|edit|...\", \"key\": \"唯一键\", ...同名参数}")
+    sp.add_argument("--journal", help="journal 路径（缺省 state 目录 apply-<计划名>.journal.jsonl）")
+    sp.add_argument("--stop-on-mismatch", action="store_true", default=True,
+                    help="任一笔核验失败或余额不符即停止（缺省即如此）")
+    sp.add_argument("--keep-going", action="store_true",
+                    help="仅对“未发出写请求就失败”的行继续往下执行")
+    sp.add_argument("--json", action="store_true")
+    sp.set_defaults(fn=cmd_apply)
+
     sp = sub.add_parser("audit", help="查看本机审计日志（--confirm 写入记录）")
     sp.add_argument("--limit", type=int, default=20, help="最近 N 条（0 = 全部）")
     sp.add_argument("--json", action="store_true")
@@ -2846,6 +2922,8 @@ def build_parser():
                     help="资产账户名称或 ID（缺省 -1 = 不关联资产）；写入后核验余额变化")
     sp.add_argument("--image", action="append", metavar="PATH",
                     help="账单图片（JPEG/PNG/WEBP，≤10MB，可重复，最多 6 张）")
+    sp.add_argument("--flag", type=int, choices=(1, 2, 3),
+                    help="extra.flag：1=不计收支、2=不计预算、3=两者")
     sp.add_argument("--allow-duplicate", action="store_true",
                     help=f"近 {DUPLICATE_WINDOW_DAYS} 天已有同金额同备注同日账单时仍写入")
     sp.set_defaults(fn=cmd_add)
@@ -2855,6 +2933,8 @@ def build_parser():
     sp.add_argument("--book", help="缺省账本名或 ID（行内 book 列优先）")
     sp.add_argument("--asset", default="-1",
                     help="缺省资产名称或 ID（行内 asset 列优先；-1 = 不关联）")
+    sp.add_argument("--flag", type=int, choices=(1, 2, 3),
+                    help="缺省 extra.flag（行内 flag 列优先）：1=不计收支、2=不计预算")
     sp.add_argument("--json", action="store_true")
     sp.set_defaults(fn=cmd_import)
 
@@ -3095,6 +3175,34 @@ def build_parser():
     sp.add_argument("--date", help="YYYY-MM-DD（缺省今天）")
     sp.add_argument("--json", action="store_true")
     sp.set_defaults(fn=cmd_refund)
+
+    sp = sub.add_parser("refund-edit", help="修改既有退款（金额/到账资产/日期/备注）")
+    sp.add_argument("--id", required=True, help="退款账单 ID（type=20）")
+    sp.add_argument("--money", help="新退款额（原消费币种）")
+    sp.add_argument("--to-asset", help="新到账资产名称或 ID")
+    sp.add_argument("--account-amount", help="到账资产币种实际金额")
+    sp.add_argument("--estimate", action="store_true", help="跨币种且无法沿用原比例时按汇率估算")
+    sp.add_argument("--base-money", help="两端都不是本位币时：本位币折算金额")
+    sp.add_argument("--date", help="YYYY-MM-DD")
+    sp.add_argument("--remark")
+    sp.add_argument("--json", action="store_true")
+    sp.set_defaults(fn=cmd_refund_edit)
+
+    sp = sub.add_parser("refund-delete", help="删除一条退款（危险；核验原账单退款关系与余额回滚）")
+    sp.add_argument("--id", required=True, help="退款账单 ID（type=20）")
+    sp.add_argument("--json", action="store_true")
+    sp.set_defaults(fn=cmd_refund_delete)
+
+    sp = sub.add_parser("balance-set", help="把资产调到目标余额（平账）")
+    sp.add_argument("--asset", required=True, help="资产名称或 ID")
+    sp.add_argument("--to", required=True, help="目标余额（资产币种）")
+    sp.add_argument("--mode", choices=("bill", "silent"), default="bill",
+                    help="bill=生成 flag=1 平账账单（默认）；silent=直接改余额不生成账单")
+    sp.add_argument("--date", help="平账账单日期 YYYY-MM-DD（bill 模式）")
+    sp.add_argument("--remark", help="追加在「平账(旧 ~ 新)」后的备注")
+    sp.add_argument("--category", help="平账账单分类名或 ID（缺省由服务端映射默认分类）")
+    sp.add_argument("--json", action="store_true")
+    sp.set_defaults(fn=cmd_balance_set)
 
     sp = sub.add_parser("reimburse", help="报销一笔待报销支出")
     sp.add_argument("--id", required=True, help="待报销账单 ID")
@@ -3532,6 +3640,288 @@ def _print_dry_run(args, client, intercept):
     if args.cmd in _DANGEROUS_COMMANDS:
         hint += "（危险命令还需 --yes 或交互输入 y）"
     print(hint + "。后续步骤（回拉核验等）在 dry-run 中不会执行。")
+
+
+# ---------------------------------------------------------------- apply
+APPLY_OPS = ("add", "edit", "delete", "refund", "refund-edit", "refund-delete",
+             "transfer", "repay", "balance-set")
+_APPLY_RESERVED = frozenset({"op", "key", "confirm", "yes", "json"})
+_APPLY_STOP_STATUSES = ("unconfirmed", "mismatch")
+
+
+def _apply_argv(entry):
+    argv = [entry["op"]]
+    for key, value in entry.items():
+        if key in _APPLY_RESERVED:
+            continue
+        flag = "--" + str(key).replace("_", "-")
+        if value is None or value is False:
+            continue
+        if value is True:
+            argv.append(flag)
+        elif isinstance(value, list):
+            for item in value:
+                argv += [flag, str(item)]
+        elif isinstance(value, (dict,)):
+            raise QianjiError("APPLY_PLAN", f"字段 {key} 不能是对象")
+        else:
+            argv += [flag, str(value)]
+    return argv
+
+
+def _load_plan(path):
+    entries, keys = [], set()
+    try:
+        fh = open(os.path.expanduser(path), encoding="utf-8")
+    except OSError as exc:
+        raise QianjiError("APPLY_PLAN", f"无法读取计划文件：{exc.strerror or exc}") from exc
+    with fh:
+        for lineno, line in enumerate(fh, start=1):
+            line = line.strip()
+            if not line or line.startswith("#"):
+                continue
+            try:
+                entry = json.loads(line)
+            except ValueError as exc:
+                raise QianjiError("APPLY_PLAN", f"第 {lineno} 行不是合法 JSON：{exc}") from exc
+            if not isinstance(entry, dict):
+                raise QianjiError("APPLY_PLAN", f"第 {lineno} 行必须是 JSON 对象")
+            op, key = entry.get("op"), entry.get("key")
+            if op not in APPLY_OPS:
+                raise QianjiError("APPLY_PLAN",
+                                  f"第 {lineno} 行 op 不支持：{op}（可选：{', '.join(APPLY_OPS)}）")
+            if not isinstance(key, str) or not key.strip():
+                raise QianjiError("APPLY_PLAN", f"第 {lineno} 行缺少非空字符串 key")
+            if key in keys:
+                raise QianjiError("APPLY_PLAN", f"第 {lineno} 行 key 重复：{key}")
+            keys.add(key)
+            entry["_line"] = lineno
+            entries.append(entry)
+    if not entries:
+        raise QianjiError("APPLY_PLAN", "计划文件没有任何操作")
+    return entries
+
+
+def _parse_op(entry):
+    parser = build_parser()
+    argv = _apply_argv({k: v for k, v in entry.items() if k != "_line"})
+    err = io.StringIO()
+    try:
+        with redirect_stderr(err):
+            sub_args = parser.parse_args(argv)
+    except SystemExit:
+        msg = err.getvalue().strip().splitlines()[-1:] or ["参数错误"]
+        raise QianjiError("APPLY_PLAN", f"第 {entry['_line']} 行（key={entry['key']}）参数无效：{msg[0]}")
+    return argv, sub_args
+
+
+def _journal_path(args):
+    if args.journal:
+        return os.path.expanduser(args.journal)
+    base = os.path.splitext(os.path.basename(args.plan))[0] or "plan"
+    return os.path.join(state.state_dir(), f"apply-{base}.journal.jsonl")
+
+
+def _read_journal(path):
+    last = {}
+    if not os.path.isfile(path):
+        return last
+    with open(path, encoding="utf-8") as fh:
+        for line in fh:
+            try:
+                row = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(row, dict) and row.get("key"):
+                last[row["key"]] = row
+    return last
+
+
+def _append_journal(path, row):
+    directory = os.path.dirname(path)
+    if directory:
+        os.makedirs(directory, mode=0o700, exist_ok=True)
+    fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+    try:
+        os.write(fd, (json.dumps(row, ensure_ascii=False) + "\n").encode("utf-8"))
+    finally:
+        os.close(fd)
+
+
+def _intercept_deltas(client, intercept):
+    """dry-run 拦截到的写请求对资产余额的预期影响（尽力估算）。"""
+    from decimal import Decimal
+
+    deltas, notes = {}, []
+
+    def add(effects):
+        for aid, delta in effects or []:
+            if aid not in (None, "", "-1"):
+                deltas[aid] = deltas.get(aid, Decimal("0")) + delta
+
+    memo = getattr(client, "_raw_bill_memo", {}) or {}
+    body = intercept.body or {}
+    try:
+        v = json.loads(body.get("v") or "{}", parse_int=str, parse_float=str)
+    except ValueError:
+        v = {}
+    if intercept.path == "/bill/syncall":
+        bills = (v.get("bills") or {}) if isinstance(v, dict) else {}
+        for bill in bills.get("changelist") or []:
+            old = memo.get(str(bill.get("id")))
+            if old is not None:
+                add([(a, -d) for a, d in (fx_mod.bill_effects(old) or [])])
+            eff = fx_mod.bill_effects(bill)
+            if eff is None:
+                notes.append(f"账单类型 {bill.get('type')} 余额影响未知")
+            add(eff)
+        for bid in bills.get("dellist") or []:
+            old = memo.get(str(bid))
+            if old is None:
+                notes.append(f"删除 {bid}：原账单未在本次读取中，余额回滚未估算")
+            else:
+                add([(a, -d) for a, d in (fx_mod.bill_effects(old) or [])])
+    elif intercept.path == "/bill/refund2" and isinstance(v, dict):
+        source = memo.get(str(body.get("did")))
+        if v.get("billid") is not None:
+            old = memo.get(str(v.get("billid")))
+            if old is not None:
+                add([(a, -d) for a, d in (fx_mod.bill_effects(old) or [])])
+        dest = str(v.get("assetid") or (source or {}).get("assetid") or "-1")
+        add([(dest, Decimal(str(v.get("money"))))])
+    elif intercept.path == "/asset/submit" and isinstance(v, dict):
+        cur = {str(a.get("id")): a for a in client.list_assets(include_hidden=True)}
+        old = cur.get(str(v.get("id")))
+        if old is not None and v.get("money") is not None:
+            add([(str(v.get("id")), Decimal(str(v.get("money"))) - Decimal(str(old.get("money"))))])
+    else:
+        notes.append(f"{intercept.path} 的余额影响未估算")
+    return {k: v for k, v in deltas.items() if v != 0}, notes
+
+
+def cmd_apply(client, args):
+    from decimal import Decimal
+
+    entries = _load_plan(args.plan)
+    parsed = [(entry,) + _parse_op(entry) for entry in entries]
+    confirm = bool(getattr(args, "confirm", False))
+    dangerous = [e["key"] for e, _a, sa in parsed if sa.cmd in _DANGEROUS_COMMANDS]
+    if confirm and dangerous and not getattr(args, "yes", False):
+        raise QianjiError(
+            "CONFIRM_REQUIRED",
+            f"计划含危险操作（{', '.join(dangerous)}）：真正执行需在命令行另加 --yes")
+    journal = _journal_path(args)
+    done = _read_journal(journal) if confirm else {}
+    results, totals = [], {}
+    stopped = None
+    names = {}
+
+    def reset():
+        for attr, value in (("write_log", []), ("audit_before", []),
+                            ("uploaded_image_keys", []), ("dry_run_notes", []),
+                            ("dry_run_images", [])):
+            if hasattr(client, attr):
+                setattr(client, attr, value)
+
+    for entry, argv, sub_args in parsed:
+        key = entry["key"]
+        prev = done.get(key)
+        if prev and prev.get("status") == "ok":
+            results.append({"key": key, "op": entry["op"], "status": "skipped",
+                            "reason": "journal 已记录成功"})
+            continue
+        if prev and prev.get("status") in _APPLY_STOP_STATUSES:
+            stopped = (f"key={key} 上次结果为 {prev['status']}（{prev.get('message', '')}），"
+                       "需人工核查；确认后编辑 journal 把该行 status 改为 ok 或删除该行再运行")
+            results.append({"key": key, "op": entry["op"], "status": "blocked"})
+            break
+        reset()
+        sub_args.confirm = confirm
+        sub_args.yes = bool(getattr(args, "yes", False))
+        sub_args.json = True
+        sub_args._emitted = None
+        out = io.StringIO()
+        row = {"key": key, "op": entry["op"], "line": entry["_line"]}
+        error = None
+        try:
+            with redirect_stdout(out):
+                code = sub_args.fn(client, sub_args)
+            payload = sub_args._emitted if isinstance(sub_args._emitted, dict) else {}
+            verified = payload.get("verified") is not False and code == 0
+            balance_ok = payload.get("balance_verified") is not False
+            row["status"] = "ok" if verified and balance_ok else "mismatch"
+            ids = [payload.get(k) for k in ("id", "bill_id") if payload.get(k)]
+            ids += [b.get("id") for b in payload.get("bills") or [] if isinstance(b, dict)]
+            row.update(ids=[str(i) for i in ids], verified=payload.get("verified"),
+                       balance_verified=payload.get("balance_verified"))
+            if row["status"] != "ok":
+                row["message"] = payload.get("reason") or "核验未通过或余额不符"
+        except DryRunIntercept as intercept:
+            deltas, notes = _intercept_deltas(client, intercept)
+            request = state.scrub(state.decode_write_request(intercept.path, intercept.body))
+            row.update(status="dry-run", path=intercept.path,
+                       summary=[line.strip() for line in _dry_run_summary(intercept.path, request)],
+                       notes=list(getattr(client, "dry_run_notes", None) or []) + notes,
+                       expected_deltas={k: format(v, "f") for k, v in deltas.items()},
+                       raw_v=intercept.body.get("v") if intercept.path == "/bill/syncall" else None)
+            for aid, delta in deltas.items():
+                totals[aid] = totals.get(aid, Decimal("0")) + delta
+        except QianjiError as exc:
+            error = exc
+            wrote = bool(getattr(client, "write_log", None))
+            row.update(status="unconfirmed" if wrote else "failed_no_write",
+                       error_code=exc.code, message=exc.message)
+        if confirm:
+            _maybe_audit(sub_args, client, argv, 0 if row["status"] == "ok" else 1, error)
+            row["ts"] = time.strftime("%Y-%m-%dT%H:%M:%S%z")
+            _append_journal(journal, {k: v for k, v in row.items() if k != "raw_v"})
+            reset()
+        results.append(row)
+        if row["status"] not in ("ok", "dry-run"):
+            if row["status"] == "failed_no_write" and getattr(args, "keep_going", False):
+                continue
+            stopped = f"key={key} {row['status']}：{row.get('message', '')}"
+            break
+    if totals:
+        try:
+            names = {str(a.get("id")): a.get("name") for a in client.list_assets(include_hidden=True)}
+        except QianjiError:
+            names = {}
+    pending = [e["key"] for e, _a, _s in parsed
+               if e["key"] not in {r["key"] for r in results}]
+    summary = {
+        "plan": args.plan, "confirm": confirm, "journal": journal if confirm else None,
+        "results": results, "not_run": pending, "stopped": stopped,
+        "expected_net_by_asset": [
+            {"asset_id": aid, "asset_name": names.get(aid), "delta": format(d, "f")}
+            for aid, d in sorted(totals.items())],
+    }
+    lines = [f"{'执行' if confirm else 'DRY-RUN（未加 --confirm，没有发送任何写请求）'}：{args.plan}"]
+    for r in results:
+        line = f"[{r['status']}] {r['key']}（{r['op']}）"
+        if r.get("summary"):
+            line += "\n    " + "\n    ".join(r["summary"])
+        if r.get("notes"):
+            line += "\n    注意：" + "；".join(r["notes"])
+        if r.get("expected_deltas"):
+            line += "\n    预期余额变化：" + "，".join(f"{a} {d}" for a, d in r["expected_deltas"].items())
+        if r.get("ids"):
+            line += f"｜ID {','.join(r['ids'])}"
+        if r.get("message"):
+            line += f"｜{r['message']}"
+        lines.append(line)
+    if summary["expected_net_by_asset"]:
+        lines.append("按资产预期净变化（各行独立估算，未叠加前序操作的影响）：")
+        lines += [f"  {x['asset_name'] or x['asset_id']}：{x['delta']}"
+                  for x in summary["expected_net_by_asset"]]
+    if pending:
+        lines.append("未执行：" + "、".join(pending))
+    if stopped:
+        lines.append("已停止：" + stopped)
+    if confirm:
+        lines.append(f"journal：{journal}")
+    emit(args, summary, "\n".join(_clean_for_terminal(x, 4000) for x in lines))
+    return 1 if stopped else 0
 
 
 def _maybe_audit(args, client, argv, exit_code, error=None):

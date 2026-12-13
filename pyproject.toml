@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "qianji-cli"
-version = "0.2.0"
+version = "0.3.0"
 description = "钱迹（Qianji）非官方命令行工具：零第三方依赖，凭证可实时读取 Mac 官方 App 登录态，写操作默认 dry-run，附只读 MCP 服务器"
 readme = "README.md"
 requires-python = ">=3.9"

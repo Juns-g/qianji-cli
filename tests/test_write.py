@@ -236,6 +236,54 @@ class FakeServer:
         self.balance_skew = "0"
         # 退款后在父账 extra.rfds 记录子账单（可选，模拟生产父子关系）
         self.link_refund_rfds = False
+        self.clean_rfds_on_delete = False
+        self.refund_edits = []
+
+    def _unlink_refund(self, child):
+        """删除退款行：退款到账资产回滚；clean_rfds_on_delete 时清理父账 rfds。"""
+        from decimal import Decimal
+        if self.link_bill_assets:
+            asset = self.assets.get(str(child.get("assetid", "-1")))
+            if asset is not None:
+                asset["money"] = str(Decimal(str(asset["money"])) - Decimal(str(child["money"])))
+        if self.clean_rfds_on_delete:
+            parent = self.store.get(str((child.get("extra") or {}).get("refundsid")))
+            if parent is not None:
+                pextra = dict(parent.get("extra") or {})
+                rfds = dict(pextra.get("rfds") or {})
+                rfds.pop(str(child["id"]), None)
+                pextra["rfds"] = rfds
+                parent["extra"] = pextra
+
+    def _edit_refund(self, src, spec):
+        from decimal import Decimal
+        rid = str(spec["billid"])
+        child = self.store[rid]
+        if self.link_bill_assets:
+            old = self.assets.get(str(child.get("assetid", "-1")))
+            if old is not None:
+                old["money"] = str(Decimal(str(old["money"])) - Decimal(str(child["money"])))
+        child["money"] = spec["money"]
+        child["time"] = spec["time"]
+        child["remark"] = spec.get("remark", "")
+        if spec.get("assetid") is not None:
+            child["assetid"] = str(spec["assetid"])
+        extra = dict(child.get("extra") or {})
+        if spec.get("currency"):
+            extra["curr"] = dict(spec["currency"])
+        child["extra"] = extra
+        if self.link_bill_assets:
+            new = self.assets.get(str(child.get("assetid", "-1")))
+            if new is not None:
+                new["money"] = str(Decimal(str(new["money"])) + Decimal(str(spec["money"])))
+        if self.link_refund_rfds:
+            pextra = dict(src.get("extra") or {})
+            rfds = dict(pextra.get("rfds") or {})
+            rfds[rid] = spec["money"]
+            pextra["rfds"] = rfds
+            src["extra"] = pextra
+        self.refund_edits.append(spec)
+        return json.dumps({"ec": 200, "data": {"list": []}})
 
     def _link_bill_asset(self, bill, sign):
         from decimal import Decimal
@@ -285,18 +333,24 @@ class FakeServer:
                             curr.get("ts") != curr.get("ss") else stored_amt + max(-adj, Decimal("0"))
                         dst["money"] = str(Decimal(str(dst["money"])) + credit)
             for bid in bills.get("dellist", []):
-                self._link_bill_asset(self.store.get(str(bid)), -1)
+                gone = self.store.get(str(bid))
+                self._link_bill_asset(gone, -1)
+                if gone is not None and str(gone.get("type")) == "20":
+                    self._unlink_refund(gone)
                 self.store.pop(str(bid), None)
                 result["del_ids"].append(str(bid))
             return json.dumps({"ec": 200, "data": {"sync_result": {"bill": result}}})
         if path == "/bill/refund2":
             src = self.store[form["did"][0]]
             spec = json.loads(form["v"][0], parse_int=str, parse_float=str)
+            if spec.get("billid") is not None:
+                return self._edit_refund(src, spec)
             rid = str(int(src["id"]) + 7 + len(self.store))
             child_extra = {"refundsid": src["id"], "flag": 0, "tags": [], "transfee": 0}
             if spec.get("currency"):
                 child_extra["curr"] = dict(spec["currency"])
-            dest = str(spec.get("assetid", src.get("assetid", "-1")))
+            # 真实服务端：v 不带 assetid 时退款不入任何资产（assetid=-1），不会回落到原账资产
+            dest = str(spec.get("assetid", "-1"))
             self.store[rid] = {
                 "id": rid, "userid": src["userid"], "bookid": src["bookid"],
                 "cateid": src["cateid"], "type": "20", "money": spec["money"],
