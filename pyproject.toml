@@ -1,0 +1,27 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "qianji-cli"
+version = "0.1.0"
+description = "钱迹（Qianji）非官方命令行工具：零第三方依赖，凭证可实时读取 Mac 官方 App 登录态，写操作默认 dry-run，附只读 MCP 服务器"
+readme = "README.md"
+requires-python = ">=3.9"
+license = "MIT"
+license-files = ["LICENSE", "THIRD_PARTY_NOTICES.md", "PROVENANCE.md"]
+authors = [{ name = "Juns-g" }]
+keywords = ["qianji", "cli", "mcp", "bookkeeping"]
+
+[project.urls]
+Homepage = "https://github.com/Juns-g/qianji-cli"
+
+[project.scripts]
+qianji = "qianji_cli.cli:main"
+qianji-mcp = "qianji_cli.mcp_server:main"
+
+[tool.setuptools]
+packages = ["qianji_cli"]
+
+[tool.setuptools.package-data]
+qianji_cli = ["skills/**/*.md"]
